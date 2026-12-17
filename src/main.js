@@ -1,0 +1,615 @@
+import * as THREE from 'three';
+import { SCENARIOS } from './physics/Scenarios.js';
+import { FlightPhysics, FLAP_DETENTS, AUTOBRAKE_MODES } from './physics/FlightPhysics.js';
+import { A320ModelController } from './aircraft/A320ModelController.js';
+import { AirportWorld } from './world/AirportWorld.js';
+import { CameraController, CAMERA_MODES } from './camera/CameraController.js';
+import { AirbusPFD } from './ui/AirbusPFD.js';
+import { CockpitDisplays } from './ui/CockpitDisplays.js';
+import { TouchControls } from './ui/TouchControls.js';
+import { SoundEngine } from './audio/SoundEngine.js';
+
+/**
+ * Airbus A320neo Wizz Air (HA-LJA) — Full 3D Browser Landing Simulator
+ */
+
+const canvas = document.getElementById('sim-canvas');
+
+function createResilientRenderer(canvasEl) {
+  const attempts = [
+    { canvas: canvasEl, antialias: true, powerPreference: 'default', failIfMajorPerformanceCaveat: false },
+    { canvas: canvasEl, antialias: false, powerPreference: 'low-power', failIfMajorPerformanceCaveat: false },
+  ];
+  let lastErr = null;
+  for (const opts of attempts) {
+    try {
+      return new THREE.WebGLRenderer(opts);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  // Try explicit WebGL1/WebGL2 fallback context if Three.js default constructor threw
+  const gl = canvasEl.getContext('webgl2', { antialias: false, failIfMajorPerformanceCaveat: false })
+          || canvasEl.getContext('webgl', { antialias: false, failIfMajorPerformanceCaveat: false });
+  if (gl) {
+    return new THREE.WebGLRenderer({ canvas: canvasEl, context: gl, antialias: false });
+  }
+  const statusEl = document.getElementById('loading-status');
+  if (statusEl) {
+    statusEl.textContent = 'Twoja przeglądarka nie udostępnia kontekstu WebGL (włącz akcelerację sprzętową w ustawieniach przeglądarki).';
+  }
+  throw lastErr || new Error('WebGL unavailable');
+}
+
+const renderer = createResilientRenderer(canvas);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(52, window.innerWidth / window.innerHeight, 0.25, 28000);
+
+// Core Subsystems
+const physics = new FlightPhysics();
+const world = new AirportWorld(scene, renderer);
+const aircraft = new A320ModelController(scene);
+const camCtrl = new CameraController(camera, canvas);
+const pfdCanvas = document.getElementById('pfd-canvas');
+const pfd = new AirbusPFD(pfdCanvas);
+const cockpitDisplays = new CockpitDisplays(pfdCanvas);
+const sound = new SoundEngine();
+
+// Hook touchdown event for volumetric tire smoke & chirp sound!
+physics.onTouchdownEvent = (_leg, worldPos, impactFpm) => {
+  world.spawnTireSmoke(worldPos, impactFpm);
+  sound.playTouchdownSound(impactFpm);
+};
+
+// Simulator UI State
+const scenarioKeys = Object.keys(SCENARIOS);
+let currentScenarioId = 'final_3nm';
+let isPaused = false;
+let inPreFlight = true;
+let rotateDismissed = false;
+let isMobileMode = window.matchMedia('(pointer: coarse)').matches
+  || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+let scoreShown = false;
+const keysDown = new Set();
+
+// DOM references
+const elScenario   = document.getElementById('scenario-select');
+const elWeather    = document.getElementById('weather-select');
+const elCamera     = document.getElementById('camera-select');
+const elThrottle   = document.getElementById('throttle-slider');
+const elAlert      = document.getElementById('alert-banner');
+const elScoreMod   = document.getElementById('score-modal');
+const elHelpMod    = document.getElementById('help-modal');
+const elPreflight  = document.getElementById('preflight-overlay');
+const elPfScenario = document.getElementById('pf-scenario');
+const elPfWeather  = document.getElementById('pf-weather');
+const elPfDesktop  = document.getElementById('pf-mode-desktop');
+const elPfMobile   = document.getElementById('pf-mode-mobile');
+const elModeToggle = document.getElementById('btn-mode-toggle');
+
+// Multi-Touch Flight Controls (Mobile Landscape Mode)
+const touchCtrl = new TouchControls(physics, {
+  onSyncUI: () => syncUIButtons(),
+  onCycleCamera: () => camCtrl.cycleMode(),
+  onUnlockAudio: () => sound.unlock(),
+});
+
+function updateOrientationGuard() {
+  const isPortrait = window.innerHeight > window.innerWidth;
+  const needRotate = isMobileMode && !inPreFlight && isPortrait && !rotateDismissed;
+  document.body.classList.toggle('require-landscape', needRotate);
+}
+
+function applyControlMode(mobile) {
+  isMobileMode = Boolean(mobile);
+  document.body.classList.toggle('mobile-mode', isMobileMode);
+  touchCtrl.setEnabled(isMobileMode && !inPreFlight);
+  if (elPfDesktop) elPfDesktop.classList.toggle('active', !isMobileMode);
+  if (elPfMobile)  elPfMobile.classList.toggle('active', isMobileMode);
+  if (elModeToggle) {
+    elModeToggle.textContent = isMobileMode ? '📱 MOB' : '🖥 PC';
+    elModeToggle.classList.toggle('active', isMobileMode);
+  }
+  updateOrientationGuard();
+}
+
+// Populate dropdowns (top bar + pre-flight card)
+for (const key of scenarioKeys) {
+  const opt = document.createElement('option');
+  opt.value = key;
+  opt.textContent = SCENARIOS[key].name;
+  elScenario.appendChild(opt);
+  if (elPfScenario) elPfScenario.appendChild(opt.cloneNode(true));
+}
+CAMERA_MODES.forEach((m, idx) => {
+  const opt = document.createElement('option');
+  opt.value = String(idx);
+  opt.textContent = `${idx + 1}. ${m.label}`;
+  elCamera.appendChild(opt);
+});
+
+// Pre-flight Mode Switcher & Start Flight Bindings
+elPfDesktop?.addEventListener('click', () => applyControlMode(false));
+elPfMobile?.addEventListener('click', () => applyControlMode(true));
+elPfScenario?.addEventListener('change', (e) => {
+  const sc = SCENARIOS[e.target.value];
+  if (sc && elPfWeather) elPfWeather.value = sc.weather;
+  loadScenario(e.target.value, true);
+});
+elPfWeather?.addEventListener('change', (e) => {
+  elWeather.value = e.target.value;
+  world.applyWeather(e.target.value);
+});
+elModeToggle?.addEventListener('click', () => {
+  rotateDismissed = false;
+  applyControlMode(!isMobileMode);
+});
+document.getElementById('btn-dismiss-rotate')?.addEventListener('click', () => {
+  rotateDismissed = true;
+  updateOrientationGuard();
+});
+document.getElementById('btn-start-flight')?.addEventListener('click', async () => {
+  sound.unlock();
+  inPreFlight = false;
+  rotateDismissed = false;
+  elPreflight?.classList.add('hidden');
+  applyControlMode(isMobileMode);
+  if (elPfScenario) {
+    loadScenario(elPfScenario.value, false);
+  }
+  if (elPfWeather) {
+    elWeather.value = elPfWeather.value;
+    world.applyWeather(elPfWeather.value);
+  }
+  if (isMobileMode) {
+    // Best-effort landscape lock on supported mobile browsers (safe no-op on desktop/iOS Safari)
+    try {
+      if (document.documentElement.requestFullscreen && window.innerWidth < 1024) {
+        await document.documentElement.requestFullscreen().catch(() => {});
+      }
+      if (screen.orientation && screen.orientation.lock) {
+        await screen.orientation.lock('landscape').catch(() => {});
+      }
+    } catch (_) {}
+  }
+  isPaused = false;
+  document.getElementById('btn-pause').textContent = '⏸ Pauza';
+});
+applyControlMode(isMobileMode);
+
+camCtrl.onModeChange = (idx) => {
+  elCamera.value = String(idx);
+  // In 1st-Person Cockpit View, cleanly hide the floating 2D PFD & 2D ECAM overlays so the
+  // entire 3D Airbus A320neo cockpit (live 3D PFD/ND/ECAM, MCDU, sidestick, throttle!) is unobstructed!
+  const isCockpit = (idx === 2);
+  const pfdPanel = document.getElementById('pfd-panel');
+  const ecamPanel = document.getElementById('ecam-panel');
+  if (pfdPanel) pfdPanel.classList.toggle('hidden', isCockpit);
+  if (ecamPanel) ecamPanel.classList.toggle('compact-cockpit', isCockpit);
+};
+
+function loadScenario(id, keepPaused = false) {
+  currentScenarioId = id;
+  elScenario.value = id;
+  if (elPfScenario) elPfScenario.value = id;
+  const sc = SCENARIOS[id];
+  elWeather.value = sc.weather;
+  if (elPfWeather) elPfWeather.value = sc.weather;
+  world.applyWeather(sc.weather);
+  physics.reset(sc);
+  touchCtrl.resetInputs();
+  camCtrl.snap(physics);
+  sound.resetCallouts(physics.aglM * 3.28084);
+  scoreShown = false;
+  elScoreMod.classList.add('hidden');
+  isPaused = Boolean(keepPaused);
+  document.getElementById('btn-pause').textContent = isPaused ? '▶ Wznów' : '⏸ Pauza';
+  syncUIButtons();
+}
+
+function syncUIButtons() {
+  document.getElementById('btn-fbw').textContent = `FBW: ${physics.fbwEnabled ? 'ON' : 'OFF'}`;
+  document.getElementById('btn-fbw').classList.toggle('active', physics.fbwEnabled);
+  document.getElementById('btn-athr').textContent = `A/THR: ${physics.autothrottle ? 'ON' : 'OFF'}`;
+  document.getElementById('btn-athr').classList.toggle('active', physics.autothrottle);
+
+  document.querySelectorAll('#flap-pills button').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.flap) === physics.flapsDetent);
+  });
+
+  document.getElementById('btn-sp-arm').classList.toggle('active', physics.spoilersArmed);
+  document.getElementById('btn-sp-tog').classList.toggle('active', physics.spoilersManual > 0.1);
+  document.getElementById('btn-gear').textContent = physics.gearTarget ? 'DOWN' : 'UP';
+  document.getElementById('btn-gear').classList.toggle('active', physics.gearTarget === 1);
+  document.getElementById('btn-abrk').textContent = `A/BRK: ${AUTOBRAKE_MODES[physics.autobrake]}`;
+  document.getElementById('btn-abrk').classList.toggle('active', physics.autobrake > 0);
+  document.getElementById('btn-rev').classList.toggle('active', physics.reverserTarget > 0.5);
+}
+
+// --- Bind UI Controls ---
+elScenario.addEventListener('change', (e) => { sound.unlock(); loadScenario(e.target.value); });
+elWeather.addEventListener('change', (e) => { world.applyWeather(e.target.value); });
+elCamera.addEventListener('change', (e) => { camCtrl.setMode(Number(e.target.value)); });
+
+document.getElementById('btn-fbw').addEventListener('click', () => {
+  physics.fbwEnabled = !physics.fbwEnabled;
+  syncUIButtons();
+});
+document.getElementById('btn-athr').addEventListener('click', () => {
+  physics.autothrottle = !physics.autothrottle;
+  if (physics.autothrottle) physics.targetSpeedKt = Math.max(136, Math.round(physics.iasKt));
+  syncUIButtons();
+});
+document.getElementById('btn-sound').addEventListener('click', (e) => {
+  sound.unlock();
+  const nextMuted = sound.enabled;
+  sound.setMuted(nextMuted);
+  e.target.classList.toggle('active', sound.enabled);
+  e.target.textContent = sound.enabled ? '🔊 Audio' : '🔇 Cisza';
+});
+document.getElementById('btn-pause').addEventListener('click', (e) => {
+  isPaused = !isPaused;
+  e.target.textContent = isPaused ? '▶ Wznów' : '⏸ Pauza';
+});
+document.getElementById('btn-reset').addEventListener('click', () => { sound.unlock(); loadScenario(currentScenarioId); });
+document.getElementById('btn-help').addEventListener('click', () => elHelpMod.classList.toggle('hidden'));
+document.getElementById('btn-close-help').addEventListener('click', () => elHelpMod.classList.add('hidden'));
+
+// ECAM Interactive Controls
+elThrottle.addEventListener('input', (e) => {
+  sound.unlock();
+  physics.autothrottle = false;
+  physics.input.throttle = Number(e.target.value) / 100;
+  if (physics.input.throttle > 0.2) physics.reverserTarget = 0;
+  syncUIButtons();
+});
+document.getElementById('btn-idle').addEventListener('click', () => {
+  sound.unlock();
+  physics.autothrottle = false;
+  physics.input.throttle = 0;
+  syncUIButtons();
+});
+document.getElementById('btn-toga').addEventListener('click', () => {
+  sound.unlock();
+  physics.autothrottle = false;
+  physics.reverserTarget = 0;
+  physics.input.throttle = 1.0;
+  syncUIButtons();
+});
+document.getElementById('btn-rev').addEventListener('click', () => {
+  sound.unlock();
+  if (physics.anyMainOnGround) {
+    physics.input.throttle = 0;
+    physics.reverserTarget = physics.reverserTarget ? 0 : 1;
+    syncUIButtons();
+  }
+});
+
+document.querySelectorAll('#flap-pills button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    sound.unlock();
+    physics.flapsDetent = Number(btn.dataset.flap);
+    syncUIButtons();
+  });
+});
+
+document.getElementById('btn-sp-arm').addEventListener('click', () => {
+  physics.spoilersArmed = !physics.spoilersArmed;
+  syncUIButtons();
+});
+document.getElementById('btn-sp-tog').addEventListener('click', () => {
+  physics.spoilersManual = physics.spoilersManual > 0.1 ? 0 : 1;
+  syncUIButtons();
+});
+document.getElementById('btn-gear').addEventListener('click', () => {
+  sound.unlock();
+  physics.gearTarget = physics.gearTarget ? 0 : 1;
+  syncUIButtons();
+});
+document.getElementById('btn-abrk').addEventListener('click', () => {
+  physics.autobrake = (physics.autobrake + 1) % AUTOBRAKE_MODES.length;
+  syncUIButtons();
+});
+
+const btnBrakeHold = document.getElementById('btn-brake-hold');
+btnBrakeHold.addEventListener('pointerdown', () => { physics.input.brakes = 1; btnBrakeHold.classList.add('active'); });
+window.addEventListener('pointerup', () => {
+  if (!keysDown.has('KeyB')) { physics.input.brakes = 0; btnBrakeHold.classList.remove('active'); }
+});
+
+// Scorecard modal buttons
+document.getElementById('btn-score-retry').addEventListener('click', () => loadScenario(currentScenarioId));
+document.getElementById('btn-score-next').addEventListener('click', () => {
+  const idx = (scenarioKeys.indexOf(currentScenarioId) + 1) % scenarioKeys.length;
+  loadScenario(scenarioKeys[idx]);
+});
+document.getElementById('btn-score-close').addEventListener('click', () => elScoreMod.classList.add('hidden'));
+
+// --- Keyboard Flight Controls ---
+window.addEventListener('keydown', (e) => {
+  if (e.target && (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT')) return;
+  sound.unlock();
+  keysDown.add(e.code);
+
+  if (e.code === 'KeyG') {
+    physics.gearTarget = physics.gearTarget ? 0 : 1;
+    syncUIButtons();
+  } else if (e.code === 'KeyF') {
+    physics.flapsDetent = Math.min(4, physics.flapsDetent + 1);
+    syncUIButtons();
+  } else if (e.code === 'KeyV') {
+    physics.flapsDetent = Math.max(0, physics.flapsDetent - 1);
+    syncUIButtons();
+  } else if (e.code === 'Space' || e.code === 'Slash') {
+    e.preventDefault();
+    physics.spoilersManual = physics.spoilersManual > 0.1 ? 0 : 1;
+    syncUIButtons();
+  } else if (e.code === 'KeyX') {
+    if (physics.anyMainOnGround) {
+      physics.input.throttle = 0;
+      physics.reverserTarget = physics.reverserTarget ? 0 : 1;
+      syncUIButtons();
+    }
+  } else if (e.code === 'Digit0') {
+    physics.autothrottle = false;
+    physics.input.throttle = 0;
+    syncUIButtons();
+  } else if (e.code === 'Digit9') {
+    physics.autothrottle = false;
+    physics.reverserTarget = 0;
+    physics.input.throttle = 1.0;
+    syncUIButtons();
+  } else if (e.code === 'KeyC') {
+    camCtrl.cycleMode();
+  } else if (e.code >= 'Digit1' && e.code <= 'Digit6') {
+    camCtrl.setMode(Number(e.code.replace('Digit', '')) - 1);
+  } else if (e.code === 'KeyR') {
+    loadScenario(currentScenarioId);
+  } else if (e.code === 'KeyP') {
+    isPaused = !isPaused;
+    document.getElementById('btn-pause').textContent = isPaused ? '▶ Wznów' : '⏸ Pauza';
+  } else if (e.code === 'KeyH') {
+    elHelpMod.classList.toggle('hidden');
+  }
+});
+
+window.addEventListener('keyup', (e) => {
+  keysDown.delete(e.code);
+});
+
+function pollFlightInputs(dt) {
+  // Smooth stick deflection (merges Keyboard + Mobile Virtual Airbus Sidestick seamlessly!)
+  let tgtPitch = touchCtrl.enabled ? touchCtrl.pitch : 0;
+  let tgtRoll  = touchCtrl.enabled ? touchCtrl.roll  : 0;
+  let tgtYaw   = touchCtrl.enabled ? touchCtrl.yaw   : 0;
+  // W / ArrowUp = push stick forward (nose DOWN), S / ArrowDown = pull stick back (nose UP / FLARE!)
+  if (keysDown.has('KeyS') || keysDown.has('ArrowDown')) tgtPitch += 1;
+  if (keysDown.has('KeyW') || keysDown.has('ArrowUp'))   tgtPitch -= 1;
+  if (keysDown.has('KeyD') || keysDown.has('ArrowRight')) tgtRoll += 1;
+  if (keysDown.has('KeyA') || keysDown.has('ArrowLeft'))  tgtRoll -= 1;
+  if (keysDown.has('KeyE')) tgtYaw += 1;
+  if (keysDown.has('KeyQ')) tgtYaw -= 1;
+
+  tgtPitch = THREE.MathUtils.clamp(tgtPitch, -1, 1);
+  tgtRoll  = THREE.MathUtils.clamp(tgtRoll, -1, 1);
+  tgtYaw   = THREE.MathUtils.clamp(tgtYaw, -1, 1);
+
+  const rate = touchCtrl.enabled ? 11.0 : 6.5;
+  physics.input.pitch += (tgtPitch - physics.input.pitch) * Math.min(1, dt * rate);
+  physics.input.roll  += (tgtRoll  - physics.input.roll)  * Math.min(1, dt * rate);
+  physics.input.yaw   += (tgtYaw   - physics.input.yaw)   * Math.min(1, dt * rate);
+
+  // Throttle increment/decrement
+  if (keysDown.has('ShiftLeft') || keysDown.has('ShiftRight') || keysDown.has('Equal')) {
+    physics.autothrottle = false;
+    physics.reverserTarget = 0;
+    physics.input.throttle = Math.min(1, physics.input.throttle + dt * 0.45);
+  }
+  if (keysDown.has('ControlLeft') || keysDown.has('ControlRight') || keysDown.has('Minus')) {
+    physics.autothrottle = false;
+    physics.input.throttle = Math.max(0, physics.input.throttle - dt * 0.45);
+  }
+
+  // Manual Wheel Brakes (Keyboard B or Mobile Touch BRAKE button)
+  if (keysDown.has('KeyB') || (touchCtrl.enabled && touchCtrl.braking)) {
+    physics.input.brakes = 1;
+    btnBrakeHold.classList.add('active');
+  } else if (!btnBrakeHold.matches(':active')) {
+    physics.input.brakes = 0;
+    btnBrakeHold.classList.remove('active');
+  }
+}
+
+function showScorecard(res) {
+  if (!res) return;
+  const ring = document.getElementById('score-grade');
+  ring.textContent = res.grade;
+  ring.style.borderColor = res.color;
+  ring.style.color = res.color;
+
+  document.getElementById('score-rating').textContent = res.rating;
+  document.getElementById('score-rating').style.color = res.color;
+  document.getElementById('score-num').textContent = String(res.score);
+
+  const elReason = document.getElementById('score-reason');
+  if (res.reason) {
+    elReason.textContent = res.reason;
+    elReason.classList.remove('hidden');
+  } else {
+    elReason.classList.add('hidden');
+  }
+
+  document.getElementById('st-fpm').textContent  = `-${res.fpm} fpm`;
+  document.getElementById('st-g').textContent    = `${res.gImpact} G`;
+  document.getElementById('st-dist').textContent = `${res.distPastThresholdM} m (cel: 300 m)`;
+  document.getElementById('st-cl').textContent   = `${res.centerlineOffsetM} m`;
+  document.getElementById('st-att').textContent  = `+${res.pitchDeg}° / ${res.rollDeg}°`;
+  document.getElementById('st-stop').textContent = `${res.stopDistM} m / 3902 m`;
+
+  elScoreMod.classList.remove('hidden');
+}
+
+function updateHUD() {
+  // Top telemetry ribbon
+  const distKm = physics.distToThresholdM / 1000;
+  document.getElementById('val-dist').textContent = distKm >= 0
+    ? `${distKm.toFixed(2)} km`
+    : `PAS ${Math.round(-physics.distToThresholdM)} m`;
+  document.getElementById('val-agl').textContent = `${Math.round(physics.aglM * 3.28084)} ft`;
+  document.getElementById('val-vsi').textContent = `${physics.vsiFpm >= 0 ? '+' : ''}${Math.round(physics.vsiFpm)} fpm`;
+  document.getElementById('val-wind').textContent = `${String(physics.windFromDeg).padStart(3, '0')}° / ${physics.windSpeedKt} kt`;
+  document.getElementById('val-gload').textContent = `${physics.gLoad.toFixed(2)} G`;
+  document.getElementById('val-phase').textContent = physics.phase;
+
+  // PFD Footer & Glide status
+  document.getElementById('val-gs').textContent  = String(Math.round(physics.groundSpeedKt));
+  document.getElementById('val-aoa').textContent = `${physics.aoaDeg.toFixed(1)}°`;
+  document.getElementById('val-hdg').textContent = `${String(Math.round(physics.headingDeg)).padStart(3, '0')}°`;
+
+  const gsEl = document.getElementById('pfd-gs-status');
+  if (physics.onGround) {
+    gsEl.textContent = 'ON GROUND'; gsEl.style.color = '#38bdf8';
+  } else if (Math.abs(physics.gsDev) < 0.45 && Math.abs(physics.locDev) < 0.45) {
+    gsEl.textContent = 'ON GLIDE (2W/2R)'; gsEl.style.color = '#2ef28a';
+  } else if (physics.gsDev < -0.45) {
+    gsEl.textContent = 'TOO HIGH'; gsEl.style.color = '#ffaa22';
+  } else if (physics.gsDev > 0.45) {
+    gsEl.textContent = 'TOO LOW'; gsEl.style.color = '#ff3b4e';
+  } else {
+    gsEl.textContent = 'ALIGN LOC'; gsEl.style.color = '#ffaa22';
+  }
+
+  // ECAM Engine & Systems
+  const n1Pct = Math.round(physics.n1 * 100);
+  document.getElementById('val-n1-l').textContent = `${n1Pct}%`;
+  document.getElementById('val-n1-r').textContent = `${n1Pct}%`;
+  document.getElementById('bar-n1-l').style.width = `${n1Pct}%`;
+  document.getElementById('bar-n1-r').style.width = `${n1Pct}%`;
+  elThrottle.value = String(Math.round(physics.input.throttle * 100));
+
+  const revBadge = document.getElementById('rev-badge');
+  revBadge.className = physics.reverserPos > 0.25 ? 'badge-rev' : 'badge-off';
+  revBadge.textContent = physics.reverserPos > 0.25 ? 'REV OPEN' : 'REV';
+
+  document.getElementById('bar-spoiler').style.width = `${Math.round(physics.spoilersPos * 100)}%`;
+  document.getElementById('ecam-flex').textContent = `WING FLEX: ${physics.wingFlex >= 0 ? '+' : ''}${physics.wingFlex.toFixed(2)}`;
+
+  // 3-Green Landing Gear Lights
+  const gearCls = physics.gearPos > 0.96 ? 'down' : (physics.gearPos < 0.04 ? 'up' : 'moving');
+  for (const id of ['gl-l', 'gl-n', 'gl-r']) {
+    document.getElementById(id).className = `g-tri ${gearCls}`;
+  }
+
+  // Live 3-Leg Oleo Compression Bars
+  document.getElementById('oleo-l').style.width = `${Math.round(physics.gearState.mainL.compression * 100)}%`;
+  document.getElementById('oleo-n').style.width = `${Math.round(physics.gearState.nose.compression * 100)}%`;
+  document.getElementById('oleo-r').style.width = `${Math.round(physics.gearState.mainR.compression * 100)}%`;
+
+  // Dynamic Cockpit Warnings / Alerts
+  const aglFt = physics.aglM * 3.28084;
+  if (physics.stallWarning) {
+    elAlert.textContent = '⚠ STALL — ZWIĘKSZ CIĄG I OPUŚĆ NOS!';
+    elAlert.className = 'danger';
+  } else if (physics.overspeedWarning) {
+    elAlert.textContent = '⚠ OVERSPEED / VFE — ZMNIEJSZ PRĘDKOŚĆ!';
+    elAlert.className = 'danger';
+  } else if (physics.gearPos < 0.9 && aglFt < 500 && !physics.onGround && physics.vsiFpm < -100) {
+    elAlert.textContent = '⚠ TOO LOW GEAR — WYPUŚĆ PODWOZIE [G]!';
+    elAlert.className = 'danger';
+  } else if (!physics.anyMainOnGround && aglFt < 35 && aglFt > 3 && physics.input.throttle > 0.15 && physics.phase !== 'TAKEOFF') {
+    elAlert.textContent = 'RETARD! ŚCIĄGNIJ CIĄG NA IDLE [0] I WYRÓWNAJ (FLARE)';
+    elAlert.className = 'warn';
+  } else if (physics.phase === 'ROLLOUT' && !physics.anyMainOnGround && physics.aglM > 0.35 && physics.touchdownData) {
+    elAlert.textContent = `⚠ ODBICIE (BOUNCE #${physics.bounceCount + 1}) · -${physics.touchdownData.fpm} FPM! UTRZYMAJ NOS I POSADŹ PONOWNIE!`;
+    elAlert.className = 'warn';
+  } else if (physics.phase === 'ROLLOUT' && physics.gearCollapsed && physics.groundSpeedKt > 20) {
+    elAlert.textContent = `⚠ BARDZO TWARDE PRZYZIEMIENIE (-${physics.touchdownData?.fpm || 0} FPM)! WYHAMUJ SAMOLOT DO ZERA [X] / [B]!`;
+    elAlert.className = 'danger';
+  } else if (physics.phase === 'ROLLOUT' && physics.touchdownData && physics.groundSpeedKt > 50) {
+    const bTxt = physics.bounceCount > 0 ? ` (BOUNCE ×${physics.bounceCount})` : '';
+    elAlert.textContent = `PRZYZIEMIENIE: -${physics.touchdownData.fpm} FPM${bTxt} · WŁĄCZ ODWRACACZE [X] I HAMUJ [B]!`;
+    elAlert.className = 'ok';
+  } else {
+    elAlert.className = 'hidden';
+  }
+
+  // Render Airbus PFD Canvas & LIVE 3D Cockpit LCD Textures (PFD, ND, Upper ECAM, Lower SD!)
+  pfd.render(physics);
+  cockpitDisplays.update(physics);
+  touchCtrl.syncVisuals(FLAP_DETENTS[physics.flapsDetent].label);
+
+  // Trigger Post-Landing Scorecard ONLY once pilot brings the aircraft to a complete STOP!
+  if (!scoreShown && physics.phase === 'STOPPED') {
+    scoreShown = true;
+    showScorecard(physics.computeLandingScore());
+  }
+}
+
+// Handle Window Resize & Mobile Orientation Changes
+const onViewportChange = () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  updateOrientationGuard();
+};
+window.addEventListener('resize', onViewportChange);
+window.addEventListener('orientationchange', onViewportChange);
+
+// --- Bootstrap & Main Render Loop ---
+async function init() {
+  const fill = document.getElementById('loading-fill');
+  const status = document.getElementById('loading-status');
+  try {
+    await aircraft.load('/models/a320neo_wizzair.glb?v=5', (xhr) => {
+      if (xhr.total > 0) {
+        const pct = Math.min(98, Math.round((xhr.loaded / xhr.total) * 100));
+        fill.style.width = `${pct}%`;
+        status.textContent = `Wczytywanie modelu A320neo Wizz Air... ${pct}%`;
+      }
+    }, cockpitDisplays);
+    fill.style.width = '100%';
+    status.textContent = 'Gotowy do lotu! Wybierz tryb sterowania (Desktop / Mobilny)...';
+    // Load initial Heathrow 27R view PAUSED behind Pre-Flight Mode Switcher!
+    loadScenario('final_3nm', true);
+    aircraft.update(physics, 0.016, world.nightFactor);
+    world.update(0.016, physics.position);
+
+    setTimeout(() => {
+      document.getElementById('loading-overlay').classList.add('fade-out');
+      elPreflight?.classList.remove('hidden');
+    }, 300);
+
+    let lastTime = performance.now();
+    function animate(now) {
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      const blockedByRotate = document.body.classList.contains('require-landscape');
+      if (!isPaused && !inPreFlight && !blockedByRotate) {
+        pollFlightInputs(dt);
+        physics.step(dt);
+        aircraft.update(physics, dt, world.nightFactor);
+        world.update(dt, physics.position);
+        sound.update(physics, dt);
+      }
+      camCtrl.update(physics, dt);
+      updateHUD();
+      renderer.render(scene, camera);
+    }
+    requestAnimationFrame(animate);
+  } catch (err) {
+    console.error('Failed to load A320neo model:', err);
+    status.textContent = `Błąd ładowania modelu: ${err.message}`;
+  }
+}
+
+init();

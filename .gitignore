@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.vercel/
+.DS_Store
+*.log
+models/*.blend1
+models/a320neo_wizzair.blend
+models/a320neo_wizzair.glb
+textures/
+renders/
+__pycache__/
+*.pyc

@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <title>Airbus A320neo Wizz Air — Londyn Heathrow (EGLL) Symulator Lądowania</title>
+  <link rel="stylesheet" href="/src/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <canvas id="sim-canvas"></canvas>
+
+    <!-- Loading Overlay -->
+    <div id="loading-overlay">
+      <div class="loading-card">
+        <div class="wizz-badge"><span class="wi">WI</span><span class="zz">ZZ</span> <span class="sub">A320neo · HA-LJA</span></div>
+        <h1>Symulator Lądowania 3D · Londyn Heathrow (EGLL)</h1>
+        <p id="loading-status">Ładowanie modelu 1:1 Airbus A320neo (58 kości, PBR)...</p>
+        <div class="progress-bar"><div id="loading-fill"></div></div>
+      </div>
+    </div>
+
+    <!-- Pre-Flight Mode Switcher (Desktop vs. Mobile Landscape Touch) -->
+    <div id="preflight-overlay" class="hidden">
+      <div class="preflight-card">
+        <div class="wizz-badge"><span class="wi">WI</span><span class="zz">ZZ</span> <span class="sub">A320neo · HA-LJA · EGLL 27R</span></div>
+        <h2>Przygotowanie do Lotu — Londyn Heathrow</h2>
+        <p class="pf-subtitle">Wybierz tryb sterowania przed rozpoczęciem podejścia na pas 27R:</p>
+
+        <div class="mode-switcher" role="radiogroup" aria-label="Tryb sterowania">
+          <button id="pf-mode-desktop" class="mode-card active" type="button">
+            <div class="mode-icon">🖥</div>
+            <div class="mode-title">Komputer (Desktop)</div>
+            <div class="mode-desc">Klawiatura (W/S/A/D, Shift/Ctrl, F/G/X/B) + mysz 360° + pełny PFD i ECAM</div>
+          </button>
+          <button id="pf-mode-mobile" class="mode-card" type="button">
+            <div class="mode-icon">📱</div>
+            <div class="mode-title">Mobilna (Pozioma / Dotyk)</div>
+            <div class="mode-desc">Wirtualny Sidestick Airbus, pionowy ciąg/REV, ster kierunku i dotykowe klapy/podwozie</div>
+          </button>
+        </div>
+
+        <div class="pf-row">
+          <div class="pf-field">
+            <label for="pf-scenario">Scenariusz</label>
+            <select id="pf-scenario"></select>
+          </div>
+          <div class="pf-field">
+            <label for="pf-weather">Pogoda</label>
+            <select id="pf-weather">
+              <option value="sunset">Złoty Zachód</option>
+              <option value="daylight">Słoneczny Dzień</option>
+              <option value="storm">Burza / Porywy</option>
+              <option value="night">Noc (ILS)</option>
+            </select>
+          </div>
+        </div>
+
+        <button id="btn-start-flight" class="start-flight-btn" type="button">
+          ✈ ROZPOCZNIJ LOT (EGLL RWY 27R)
+        </button>
+      </div>
+    </div>
+
+    <!-- Portrait Orientation Guard for Mobile Landscape Mode -->
+    <div id="rotate-overlay" class="hidden">
+      <div class="rotate-card">
+        <div class="rotate-phone">📱</div>
+        <h2>Obróć telefon poziomo</h2>
+        <p>Tryb mobilny został zaprojektowany do sterowania dwoma kciukami w orientacji poziomej (Landscape).</p>
+        <button id="btn-dismiss-rotate" class="pill-btn" type="button">Kontynuuj mimo to</button>
+      </div>
+    </div>
+
+    <!-- Top Aviation Control Bar -->
+    <header id="top-bar">
+      <div class="brand-chip">
+        <span class="wi">WI</span><span class="zz">ZZ</span>
+        <span class="aircraft-tag">A320neo · HA-LJA</span>
+      </div>
+
+      <div class="toolbar-group">
+        <label class="ctrl-label">Scenariusz</label>
+        <select id="scenario-select"></select>
+
+        <label class="ctrl-label">Pogoda</label>
+        <select id="weather-select">
+          <option value="sunset">Złoty Zachód</option>
+          <option value="daylight">Słoneczny Dzień</option>
+          <option value="storm">Burza / Porywy</option>
+          <option value="night">Noc (ILS)</option>
+        </select>
+
+        <label class="ctrl-label">Kamera [C]</label>
+        <select id="camera-select"></select>
+      </div>
+
+      <div class="toolbar-actions">
+        <button id="btn-mode-toggle" class="pill-btn" title="Przełącz tryb Desktop / Mobilny">🖥 PC</button>
+        <button id="btn-fbw" class="pill-btn active" title="Airbus Normal Law Fly-By-Wire">FBW: ON</button>
+        <button id="btn-athr" class="pill-btn" title="Auto-Throttle (utrzymanie prędkości podejścia)">A/THR: OFF</button>
+        <button id="btn-sound" class="pill-btn active" title="Dźwięk silników i komunikaty GPWS">🔊 Audio</button>
+        <button id="btn-pause" class="pill-btn" title="Pauza [P]">⏸ Pauza</button>
+        <button id="btn-reset" class="pill-btn accent" title="Restart podejścia [R]">↻ Restart [R]</button>
+        <button id="btn-help" class="pill-btn" title="Sterowanie [H]">?</button>
+      </div>
+    </header>
+
+    <!-- Live Flight Alert Banner (Stall / Overspeed / Retard / Touchdown Toast) -->
+    <div id="alert-banner" class="hidden"></div>
+
+    <!-- Compact Top-Center Telemetry Ribbon -->
+    <div id="nav-ribbon">
+      <div class="ribbon-item"><span class="k">EGLL 27R</span><span id="val-dist" class="v">4.2 km</span></div>
+      <div class="ribbon-item"><span class="k">AGL</span><span id="val-agl" class="v">820 ft</span></div>
+      <div class="ribbon-item"><span class="k">VSI</span><span id="val-vsi" class="v">-720 fpm</span></div>
+      <div class="ribbon-item"><span class="k">WIATR</span><span id="val-wind" class="v">278° / 7 kt</span></div>
+      <div class="ribbon-item"><span class="k">G-LOAD</span><span id="val-gload" class="v">1.00 G</span></div>
+      <div class="ribbon-item"><span class="k">FAZA</span><span id="val-phase" class="v phase-tag">APPROACH</span></div>
+    </div>
+
+    <!-- Bottom-Left: Authentic Airbus A320 Primary Flight Display (PFD) -->
+    <section id="pfd-panel" class="cockpit-panel">
+      <div class="panel-header">
+        <span>AIRBUS PFD · EGLL ILS 27R (110.30)</span>
+        <span id="pfd-gs-status" class="status-ok">ON GLIDE</span>
+      </div>
+      <canvas id="pfd-canvas" width="300" height="222"></canvas>
+      <div class="pfd-footer">
+        <span>GS: <b id="val-gs">138</b> kt</span>
+        <span>AoA: <b id="val-aoa">4.2°</b></span>
+        <span>HDG: <b id="val-hdg">270°</b></span>
+      </div>
+    </section>
+
+    <!-- Bottom-Right: Airbus ECAM Systems & Interactive Mechanics Panel -->
+    <section id="ecam-panel" class="cockpit-panel">
+      <div class="panel-header">
+        <span>ECAM · PW1127G-JM &amp; MECHANIKA</span>
+        <span id="ecam-flex">WING FLEX: +0.40</span>
+      </div>
+
+      <div class="ecam-grid">
+        <!-- Throttle & Engine N1 -->
+        <div class="ecam-block">
+          <div class="block-title">SILNIKI N1% <span id="rev-badge" class="badge-off">REV</span></div>
+          <div class="n1-row">
+            <div class="n1-meter">
+              <div class="n1-label">ENG 1</div>
+              <div class="bar-track"><div id="bar-n1-l" class="bar-fill pink"></div></div>
+              <div id="val-n1-l" class="mono">58%</div>
+            </div>
+            <div class="n1-meter">
+              <div class="n1-label">ENG 2</div>
+              <div class="bar-track"><div id="bar-n1-r" class="bar-fill pink"></div></div>
+              <div id="val-n1-r" class="mono">58%</div>
+            </div>
+          </div>
+          <div class="slider-row">
+            <span>CIĄG [Shift/Ctrl]</span>
+            <input id="throttle-slider" type="range" min="0" max="100" value="56" />
+          </div>
+          <div class="btn-row">
+            <button id="btn-idle" class="mini-btn">IDLE [0]</button>
+            <button id="btn-toga" class="mini-btn">TOGA [9]</button>
+            <button id="btn-rev" class="mini-btn warn">REV [X]</button>
+          </div>
+        </div>
+
+        <!-- Flaps, Spoilers, Gear & Brakes -->
+        <div class="ecam-block">
+          <div class="block-title">POWIERZCHNIE &amp; PODWOZIE</div>
+          <div class="mech-row">
+            <span class="mech-label">KLAPY [F/V]</span>
+            <div class="detent-pills" id="flap-pills">
+              <button data-flap="0">0</button>
+              <button data-flap="1">1+F</button>
+              <button data-flap="2">2</button>
+              <button data-flap="3" class="active">3</button>
+              <button data-flap="4">FULL</button>
+            </div>
+          </div>
+
+          <div class="mech-row">
+            <span class="mech-label">SPOJLERY [S]</span>
+            <div class="bar-track slim"><div id="bar-spoiler" class="bar-fill amber"></div></div>
+            <button id="btn-sp-arm" class="mini-btn active">ARM</button>
+            <button id="btn-sp-tog" class="mini-btn">SPD BRK</button>
+          </div>
+
+          <div class="mech-row">
+            <span class="mech-label">PODWOZIE [G]</span>
+            <div class="gear-lights">
+              <span id="gl-l" class="g-tri down">▼</span>
+              <span id="gl-n" class="g-tri down">▼</span>
+              <span id="gl-r" class="g-tri down">▼</span>
+            </div>
+            <button id="btn-gear" class="mini-btn active">DOWN</button>
+          </div>
+
+          <div class="mech-row">
+            <span class="mech-label">HAMULCE [B]</span>
+            <button id="btn-abrk" class="mini-btn active">A/BRK: MED</button>
+            <button id="btn-brake-hold" class="mini-btn warn">BRAKE</button>
+          </div>
+
+          <!-- Live 3-Leg Oleo Suspension Compression -->
+          <div class="oleo-row">
+            <span>OLEO:</span>
+            <div class="oleo-chip">L <div class="oleo-bar"><div id="oleo-l"></div></div></div>
+            <div class="oleo-chip">N <div class="oleo-bar"><div id="oleo-n"></div></div></div>
+            <div class="oleo-chip">R <div class="oleo-bar"><div id="oleo-r"></div></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Mobile Landscape Multi-Touch Flight Controls -->
+    <div id="mobile-controls" class="hidden" aria-label="Sterowanie dotykowe">
+      <!-- Left Bottom: Virtual Airbus Sidestick + Rudder Pedals -->
+      <div class="mc-left">
+        <div id="touch-stick-base" class="touch-stick-base">
+          <div class="stick-ring"></div>
+          <div class="stick-cross-h"></div>
+          <div class="stick-cross-v"></div>
+          <span class="stick-lbl top">NOS ↓</span>
+          <span class="stick-lbl bot">FLARE ↑</span>
+          <div id="touch-stick-knob" class="touch-stick-knob"></div>
+        </div>
+        <div class="mc-rudder-row">
+          <button id="tc-rud-l" class="tc-btn rud" type="button">◀ RUD</button>
+          <button id="tc-rud-r" class="tc-btn rud" type="button">RUD ▶</button>
+        </div>
+      </div>
+
+      <!-- Right Bottom: Mechanics Action Grid + Vertical Airbus Thrust Lever -->
+      <div class="mc-right">
+        <div class="mc-actions">
+          <div class="mc-flap-pair">
+            <button id="tc-flap-dn" class="tc-btn small" type="button">F−</button>
+            <span id="tc-flap-lbl" class="tc-flap-badge">FLAP 3</span>
+            <button id="tc-flap-up" class="tc-btn small" type="button">F+</button>
+          </div>
+          <div class="mc-btn-grid">
+            <button id="tc-gear" class="tc-btn active" type="button">GEAR ▼</button>
+            <button id="tc-spoiler" class="tc-btn" type="button">SPD BRK</button>
+            <button id="tc-rev" class="tc-btn warn" type="button">REV</button>
+            <button id="tc-cam" class="tc-btn cyan" type="button">KAMERA</button>
+          </div>
+          <button id="tc-brake" class="tc-btn brake" type="button">HAMULEC (TRZYMAJ)</button>
+        </div>
+
+        <div class="mc-throttle-col">
+          <div id="touch-throttle-val" class="thr-readout">58%</div>
+          <div id="touch-throttle-track" class="touch-throttle-track">
+            <span class="thr-mark m-toga">TOGA</span>
+            <span class="thr-mark m-cl">CL</span>
+            <span class="thr-mark m-idle">IDLE</span>
+            <span class="thr-mark m-rev">REV</span>
+            <div id="touch-throttle-fill" class="touch-throttle-fill"></div>
+            <div id="touch-throttle-handle" class="touch-throttle-handle"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Controls Help Drawer -->
+    <aside id="help-modal" class="modal hidden">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2>Sterowanie — Airbus A320neo</h2>
+          <button id="btn-close-help" class="icon-close">✕</button>
+        </div>
+        <div class="help-grid">
+          <div><kbd>W</kbd> / <kbd>S</kbd> lub <kbd>↑</kbd> / <kbd>↓</kbd></div><div>Pochylenie nosa (W / ↑ nos w dół, S / ↓ nos w górę — jak drążek!)</div>
+          <div><kbd>A</kbd> / <kbd>D</kbd> lub <kbd>←</kbd> / <kbd>→</kbd></div><div>Przechylenie skrzydeł (Lotki)</div>
+          <div><kbd>Q</kbd> / <kbd>E</kbd></div><div>Ster kierunku (Rudder) i skręt koła przedniego</div>
+          <div><kbd>Shift</kbd> / <kbd>Ctrl</kbd> lub <kbd>+</kbd> / <kbd>-</kbd></div><div>Zwiększ / zmniejsz ciąg silników (0 = IDLE, 9 = TOGA)</div>
+          <div><kbd>F</kbd> / <kbd>V</kbd></div><div>Wysuń / schowaj klapy i sloty (0 → 1+F → 2 → 3 → FULL)</div>
+          <div><kbd>G</kbd></div><div>Wypuść / schowaj podwozie (pełna animacja wnęk i goleni)</div>
+          <div><kbd>Spacja</kbd> lub <kbd>/</kbd></div><div>Hamulce aerodynamiczne (10 spojlerów na skrzydłach)</div>
+          <div><kbd>X</kbd></div><div>Odwracacze ciągu (Reverse Thrust — dostępne po przyziemieniu!)</div>
+          <div><kbd>B</kbd></div><div>Hamulce kół głównych (trzymaj)</div>
+          <div><kbd>C</kbd> / <kbd>1–6</kbd> / Mysz</div><div>Zmiana kamery (1: Pościg, 2: Orbit, 3: Kokpit 1PP, 4: Skrzydło, 5: Wieża EGLL, <b>6: Kamera Podwozia</b>!)</div>
+          <div><kbd>R</kbd> / <kbd>P</kbd></div><div>Natychmiastowy restart podejścia / Pauza</div>
+        </div>
+        <p class="tip-box">
+          <b>Wskazówka pilota A320:</b> Utrzymuj 2 białe i 2 czerwone światła <b>PAPI</b> po lewej stronie pasa (ścieżka 3°) przy prędkości ~138 kt i klapach 3/FULL. Na wysokości <b>30 ft</b> delikatnie unieś nos do +5° (<i>flare</i>), a przy komunikacie <b>RETARD (20 ft)</b> ściągnij ciąg na IDLE (<kbd>0</kbd>). Po przyziemieniu uzbrojone spojlery same wyskoczą — włącz odwracacze ciągu (<kbd>X</kbd>) i zahamuj!
+        </p>
+      </div>
+    </aside>
+
+    <!-- Post-Landing Scorecard Modal -->
+    <div id="score-modal" class="modal hidden">
+      <div class="modal-card score-card">
+        <div class="score-grade-ring" id="score-grade">S</div>
+        <h2 id="score-rating">BUTTER! PERFEKCYJNE LĄDOWANIE</h2>
+        <div class="score-points"><span id="score-num">96</span> / 100 pkt</div>
+        <p id="score-reason" class="score-reason hidden"></p>
+        <div class="score-stats">
+          <div class="stat"><span>Prędkość opadania</span><b id="st-fpm">-112 fpm</b></div>
+          <div class="stat"><span>Przeciążenie przyziemienia</span><b id="st-g">1.15 G</b></div>
+          <div class="stat"><span>Odległość od progu pasa</span><b id="st-dist">315 m</b></div>
+          <div class="stat"><span>Odchylenie od osi pasa</span><b id="st-cl">1.2 m</b></div>
+          <div class="stat"><span>Pochylenie / Przechylenie</span><b id="st-att">+5.4° / 0.6°</b></div>
+          <div class="stat"><span>Droga zatrzymania</span><b id="st-stop">1420 m</b></div>
+        </div>
+        <div class="score-actions">
+          <button id="btn-score-retry" class="pill-btn accent">↻ Powtórz podejście [R]</button>
+          <button id="btn-score-next" class="pill-btn active">Następny scenariusz →</button>
+          <button id="btn-score-close" class="pill-btn">Podziwiaj samolot</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
