@@ -49,6 +49,7 @@ export class CockpitDisplays {
     this.texSD.anisotropy = 4;
 
     this.frameCounter = 0;
+    this.lastUpdateMs = 0;
   }
 
   bindToModel(model) {
@@ -77,14 +78,13 @@ export class CockpitDisplays {
     });
   }
 
-  update(p) {
-    // Always refresh PFD texture (AirbusPFD already draws every frame!)
+  update(p, nowMs = performance.now(), targetHz = 30) {
+    const intervalMs = 1000 / Math.max(5, targetHz);
+    if (nowMs - this.lastUpdateMs < intervalMs) return;
+    this.lastUpdateMs = nowMs;
+
+    // Refresh PFD + ND + ECAM + SD textures at configured Hz (only called when in 3D cockpit view!)
     this.texPFD.needsUpdate = true;
-
-    // Refresh ND / ECAM / SD at ~30 Hz for effortless 60 FPS performance!
-    this.frameCounter++;
-    if (this.frameCounter % 2 !== 0) return;
-
     this._drawND(p);
     this._drawECAM(p);
     this._drawSD(p);

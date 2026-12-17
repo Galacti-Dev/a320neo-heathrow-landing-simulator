@@ -42,7 +42,7 @@
           </button>
         </div>
 
-        <div class="pf-row">
+        <div class="pf-row pf-row-3">
           <div class="pf-field">
             <label for="pf-scenario">Scenariusz</label>
             <select id="pf-scenario"></select>
@@ -54,6 +54,16 @@
               <option value="daylight">Słoneczny Dzień</option>
               <option value="storm">Burza / Porywy</option>
               <option value="night">Noc (ILS)</option>
+            </select>
+          </div>
+          <div class="pf-field">
+            <label for="pf-graphics">Grafika</label>
+            <select id="pf-graphics">
+              <option value="low">Low (Telefon)</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="very_high">Very High</option>
+              <option value="ultra">Ultra</option>
             </select>
           </div>
         </div>
@@ -99,6 +109,7 @@
 
       <div class="toolbar-actions">
         <button id="btn-mode-toggle" class="pill-btn" title="Przełącz tryb Desktop / Mobilny">🖥 PC</button>
+        <button id="btn-graphics" class="pill-btn" title="Ustawienia grafiki i limitu FPS">⚙ Grafika</button>
         <button id="btn-fbw" class="pill-btn active" title="Airbus Normal Law Fly-By-Wire">FBW: ON</button>
         <button id="btn-athr" class="pill-btn" title="Auto-Throttle (utrzymanie prędkości podejścia)">A/THR: OFF</button>
         <button id="btn-sound" class="pill-btn active" title="Dźwięk silników i komunikaty GPWS">🔊 Audio</button>
@@ -107,6 +118,9 @@
         <button id="btn-help" class="pill-btn" title="Sterowanie [H]">?</button>
       </div>
     </header>
+
+    <!-- Live FPS Performance Badge -->
+    <div id="fps-badge" class="hidden" aria-live="off">60 FPS</div>
 
     <!-- Live Flight Alert Banner (Stall / Overspeed / Retard / Touchdown Toast) -->
     <div id="alert-banner" class="hidden"></div>
@@ -289,6 +303,130 @@
         <p class="tip-box">
           <b>Wskazówka pilota A320:</b> Utrzymuj 2 białe i 2 czerwone światła <b>PAPI</b> po lewej stronie pasa (ścieżka 3°) przy prędkości ~138 kt i klapach 3/FULL. Na wysokości <b>30 ft</b> delikatnie unieś nos do +5° (<i>flare</i>), a przy komunikacie <b>RETARD (20 ft)</b> ściągnij ciąg na IDLE (<kbd>0</kbd>). Po przyziemieniu uzbrojone spojlery same wyskoczą — włącz odwracacze ciągu (<kbd>X</kbd>) i zahamuj!
         </p>
+      </div>
+    </aside>
+
+    <!-- Graphics & Performance Settings Modal -->
+    <aside id="graphics-modal" class="modal hidden" role="dialog" aria-label="Ustawienia grafiki">
+      <div class="modal-card gfx-card">
+        <div class="modal-head">
+          <div class="gfx-head-left">
+            <h2>⚙ Ustawienia Grafiki i Wydajności</h2>
+            <span id="gfx-custom-badge" class="gfx-custom-badge hidden">Własne</span>
+          </div>
+          <button id="btn-close-graphics" class="icon-close" type="button">✕</button>
+        </div>
+
+        <div class="gfx-presets" id="gfx-presets" role="group" aria-label="Tryb grafiki">
+          <button type="button" class="gfx-preset-btn" data-preset="low">Low</button>
+          <button type="button" class="gfx-preset-btn" data-preset="medium">Medium</button>
+          <button type="button" class="gfx-preset-btn" data-preset="high">High</button>
+          <button type="button" class="gfx-preset-btn" data-preset="very_high">Very High</button>
+          <button type="button" class="gfx-preset-btn" data-preset="ultra">Ultra</button>
+        </div>
+        <p id="gfx-preset-desc" class="gfx-preset-desc"></p>
+
+        <div class="gfx-grid">
+          <div class="gfx-field">
+            <div class="gfx-field-top">
+              <label for="gfx-fps-limit">Limit FPS</label>
+              <b id="gfx-fps-val">60 FPS</b>
+            </div>
+            <select id="gfx-fps-limit">
+              <option value="0">Bez limitu (Auto)</option>
+              <option value="30">30 FPS (Oszczędzanie baterii)</option>
+              <option value="45">45 FPS</option>
+              <option value="60">60 FPS (Zalecane)</option>
+              <option value="90">90 FPS</option>
+              <option value="120">120 FPS</option>
+            </select>
+          </div>
+
+          <div class="gfx-field">
+            <div class="gfx-field-top">
+              <label for="gfx-res-scale">Skala rozdzielczości</label>
+              <b id="gfx-res-val">100%</b>
+            </div>
+            <input id="gfx-res-scale" type="range" min="50" max="100" step="5" value="100" />
+          </div>
+
+          <div class="gfx-field">
+            <div class="gfx-field-top">
+              <label for="gfx-shadows">Cienie</label>
+            </div>
+            <select id="gfx-shadows">
+              <option value="off">Wyłączone (Najszybsze)</option>
+              <option value="low">Niskie (512 px)</option>
+              <option value="medium">Średnie (1024 px)</option>
+              <option value="high">Wysokie (2048 px)</option>
+              <option value="ultra">Ultra (4096 px)</option>
+            </select>
+          </div>
+
+          <div class="gfx-field">
+            <div class="gfx-field-top">
+              <label for="gfx-clouds">Chmury 3D</label>
+            </div>
+            <select id="gfx-clouds">
+              <option value="off">Wyłączone</option>
+              <option value="low">Mało</option>
+              <option value="medium">Średnio</option>
+              <option value="high">Pełne</option>
+            </select>
+          </div>
+
+          <div class="gfx-field">
+            <div class="gfx-field-top">
+              <label for="gfx-scenery">Detale otoczenia</label>
+            </div>
+            <select id="gfx-scenery">
+              <option value="low">Niskie (Pas + Terminale)</option>
+              <option value="medium">Średnie (+ Samoloty, domy)</option>
+              <option value="high">Pełne (Londyn Heathrow)</option>
+            </select>
+          </div>
+
+          <div class="gfx-field">
+            <div class="gfx-field-top">
+              <label for="gfx-aniso">Filtrowanie tekstur</label>
+            </div>
+            <select id="gfx-aniso">
+              <option value="1">1× (Wyłączone)</option>
+              <option value="2">2×</option>
+              <option value="4">4×</option>
+              <option value="8">8×</option>
+              <option value="16">16× (Najostrzejsze)</option>
+            </select>
+          </div>
+
+          <div class="gfx-field" style="grid-column: 1 / -1;">
+            <div class="gfx-field-top">
+              <label for="gfx-draw-dist">Zasięg widzenia (Draw Distance)</label>
+              <b id="gfx-draw-val">18 km</b>
+            </div>
+            <input id="gfx-draw-dist" type="range" min="8000" max="28000" step="1000" value="18000" />
+          </div>
+        </div>
+
+        <div class="gfx-toggles">
+          <label class="gfx-toggle">
+            <input id="gfx-ibl" type="checkbox" checked />
+            <span>Odbicia PBR (IBL)</span>
+          </label>
+          <label class="gfx-toggle">
+            <input id="gfx-blur" type="checkbox" checked />
+            <span>Rozmycie HUD (Blur)</span>
+          </label>
+          <label class="gfx-toggle">
+            <input id="gfx-show-fps" type="checkbox" />
+            <span>Pokaż licznik FPS</span>
+          </label>
+        </div>
+
+        <div class="gfx-footer">
+          <button id="btn-gfx-recommended" class="pill-btn" type="button">↻ Zalecane dla urządzenia</button>
+          <button id="btn-gfx-done" class="pill-btn accent" type="button">Zastosuj i zamknij</button>
+        </div>
       </div>
     </aside>
 

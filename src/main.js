@@ -8,6 +8,11 @@ import { AirbusPFD } from './ui/AirbusPFD.js';
 import { CockpitDisplays } from './ui/CockpitDisplays.js';
 import { TouchControls } from './ui/TouchControls.js';
 import { SoundEngine } from './audio/SoundEngine.js';
+import {
+  GraphicsManager,
+  GRAPHICS_PRESETS,
+  SHADOW_CONFIGS,
+} from './graphics/GraphicsManager.js';
 
 /**
  * Airbus A320neo Wizz Air (HA-LJA) — Full 3D Browser Landing Simulator
@@ -15,11 +20,22 @@ import { SoundEngine } from './audio/SoundEngine.js';
 
 const canvas = document.getElementById('sim-canvas');
 
-function createResilientRenderer(canvasEl) {
-  const attempts = [
-    { canvas: canvasEl, antialias: true, powerPreference: 'default', failIfMajorPerformanceCaveat: false },
-    { canvas: canvasEl, antialias: false, powerPreference: 'low-power', failIfMajorPerformanceCaveat: false },
-  ];
+const initialMobileDetected = window.matchMedia('(pointer: coarse)').matches
+  || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
+const graphics = new GraphicsManager(initialMobileDetected);
+
+function createResilientRenderer(canvasEl, preferLowOverhead) {
+  const attempts = preferLowOverhead
+    ? [
+        { canvas: canvasEl, antialias: false, powerPreference: 'default', failIfMajorPerformanceCaveat: false },
+        { canvas: canvasEl, antialias: false, powerPreference: 'low-power', failIfMajorPerformanceCaveat: false },
+      ]
+    : [
+        { canvas: canvasEl, antialias: true, powerPreference: 'high-performance', failIfMajorPerformanceCaveat: false },
+        { canvas: canvasEl, antialias: true, powerPreference: 'default', failIfMajorPerformanceCaveat: false },
+        { canvas: canvasEl, antialias: false, powerPreference: 'low-power', failIfMajorPerformanceCaveat: false },
+      ];
   let lastErr = null;
   for (const opts of attempts) {
     try {
@@ -41,8 +57,8 @@ function createResilientRenderer(canvasEl) {
   throw lastErr || new Error('WebGL unavailable');
 }
 
-const renderer = createResilientRenderer(canvas);
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+const renderer = createResilientRenderer(canvas, initialMobileDetected && graphics.settings.preset === 'low');
+renderer.setPixelRatio(graphics.getEffectivePixelRatio());
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -51,7 +67,13 @@ renderer.toneMappingExposure = 1.05;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(52, window.innerWidth / window.innerHeight, 0.25, 28000);
+// Exterior near=1.2 dramatically improves mobile depth-buffer precision & eliminates runway Z-fighting!
+const camera = new THREE.PerspectiveCamera(
+  52,
+  window.innerWidth / window.innerHeight,
+  1.2,
+  graphics.settings.drawDistance
+);
 
 // Core Subsystems
 const physics = new FlightPhysics();
@@ -75,8 +97,7 @@ let currentScenarioId = 'final_3nm';
 let isPaused = false;
 let inPreFlight = true;
 let rotateDismissed = false;
-let isMobileMode = window.matchMedia('(pointer: coarse)').matches
-  || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+let isMobileMode = initialMobileDetected;
 let scoreShown = false;
 const keysDown = new Set();
 
@@ -88,9 +109,13 @@ const elThrottle   = document.getElementById('throttle-slider');
 const elAlert      = document.getElementById('alert-banner');
 const elScoreMod   = document.getElementById('score-modal');
 const elHelpMod    = document.getElementById('help-modal');
+const elGfxMod     = document.getElementById('graphics-modal');
+const elFpsBadge   = document.getElementById('fps-badge');
+const elBtnGfx     = document.getElementById('btn-graphics');
 const elPreflight  = document.getElementById('preflight-overlay');
 const elPfScenario = document.getElementById('pf-scenario');
 const elPfWeather  = document.getElementById('pf-weather');
+const elPfGraphics = document.getElementById('pf-graphics');
 const elPfDesktop  = document.getElementById('pf-mode-desktop');
 const elPfMobile   = document.getElementById('pf-mode-mobile');
 const elModeToggle = document.getElementById('btn-mode-toggle');
@@ -148,6 +173,9 @@ elPfWeather?.addEventListener('change', (e) => {
   elWeather.value = e.target.value;
   world.applyWeather(e.target.value);
 });
+elPfGraphics?.addEventListener('change', (e) => {
+  graphics.applyPreset(e.target.value);
+});
 elModeToggle?.addEventListener('click', () => {
   rotateDismissed = false;
   applyControlMode(!isMobileMode);
@@ -185,6 +213,93 @@ document.getElementById('btn-start-flight')?.addEventListener('click', async () 
 });
 applyControlMode(isMobileMode);
 
+// --- Graphics Settings Engine & Modal Synchronization ---
+const elGfxCustomBadge = document.getElementById('gfx-custom-badge');
+const elGfxPresetDesc  = document.getElementById('gfx-preset-desc');
+const elGfxFpsLimit    = document.getElementById('gfx-fps-limit');
+const elGfxFpsVal      = document.getElementById('gfx-fps-val');
+const elGfxResScale    = document.getElementById('gfx-res-scale');
+const elGfxResVal      = document.getElementById('gfx-res-val');
+const elGfxShadows     = document.getElementById('gfx-shadows');
+const elGfxClouds      = document.getElementById('gfx-clouds');
+const elGfxScenery     = document.getElementById('gfx-scenery');
+const elGfxAniso       = document.getElementById('gfx-aniso');
+const elGfxDrawDist    = document.getElementById('gfx-draw-dist');
+const elGfxDrawVal     = document.getElementById('gfx-draw-val');
+const elGfxIbl         = document.getElementById('gfx-ibl');
+const elGfxBlur        = document.getElementById('gfx-blur');
+const elGfxShowFps     = document.getElementById('gfx-show-fps');
+
+function syncGraphicsUI(s) {
+  const presetObj = GRAPHICS_PRESETS[s.preset];
+  document.querySelectorAll('#gfx-presets .gfx-preset-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.preset === s.preset);
+  });
+  if (elGfxCustomBadge) elGfxCustomBadge.classList.toggle('hidden', s.preset !== 'custom');
+  if (elGfxPresetDesc) {
+    elGfxPresetDesc.textContent = presetObj
+      ? presetObj.desc
+      : 'Konfiguracja niestandardowa — dostosowane parametry jakości i wydajności.';
+  }
+  if (elBtnGfx) {
+    elBtnGfx.textContent = presetObj ? `⚙ ${presetObj.label}` : '⚙ Własne';
+  }
+  if (elPfGraphics && presetObj) {
+    elPfGraphics.value = s.preset;
+  }
+  if (elGfxFpsLimit) elGfxFpsLimit.value = String(s.fpsLimit);
+  if (elGfxFpsVal) elGfxFpsVal.textContent = s.fpsLimit > 0 ? `${s.fpsLimit} FPS` : 'Auto';
+  if (elGfxResScale) elGfxResScale.value = String(Math.round(s.resolutionScale * 100));
+  if (elGfxResVal) elGfxResVal.textContent = `${Math.round(s.resolutionScale * 100)}%`;
+  if (elGfxShadows) elGfxShadows.value = s.shadows;
+  if (elGfxClouds) elGfxClouds.value = s.clouds;
+  if (elGfxScenery) elGfxScenery.value = s.scenery;
+  if (elGfxAniso) elGfxAniso.value = String(s.anisotropy);
+  if (elGfxDrawDist) elGfxDrawDist.value = String(s.drawDistance);
+  if (elGfxDrawVal) elGfxDrawVal.textContent = `${Math.round(s.drawDistance / 1000)} km`;
+  if (elGfxIbl) elGfxIbl.checked = Boolean(s.ibl);
+  if (elGfxBlur) elGfxBlur.checked = Boolean(s.hudBlur);
+  if (elGfxShowFps) elGfxShowFps.checked = Boolean(s.showFps);
+}
+
+function applyGraphicsToEngine(s) {
+  renderer.setPixelRatio(graphics.getEffectivePixelRatio());
+  renderer.setSize(window.innerWidth, window.innerHeight);
+
+  camera.far = s.drawDistance;
+  camera.updateProjectionMatrix();
+
+  world.applyGraphicsSettings(s, SHADOW_CONFIGS[s.shadows] || SHADOW_CONFIGS.medium);
+  document.body.classList.toggle('perf-no-blur', !s.hudBlur);
+  if (elFpsBadge) elFpsBadge.classList.toggle('hidden', !s.showFps);
+
+  syncGraphicsUI(s);
+}
+
+graphics.onChange(applyGraphicsToEngine);
+applyGraphicsToEngine(graphics.settings);
+
+// Graphics Modal & Control Listeners
+elBtnGfx?.addEventListener('click', () => elGfxMod?.classList.toggle('hidden'));
+document.getElementById('btn-close-graphics')?.addEventListener('click', () => elGfxMod?.classList.add('hidden'));
+document.getElementById('btn-gfx-done')?.addEventListener('click', () => elGfxMod?.classList.add('hidden'));
+document.getElementById('btn-gfx-recommended')?.addEventListener('click', () => {
+  graphics.resetToRecommended(isMobileMode);
+});
+document.querySelectorAll('#gfx-presets .gfx-preset-btn').forEach((btn) => {
+  btn.addEventListener('click', () => graphics.applyPreset(btn.dataset.preset));
+});
+elGfxFpsLimit?.addEventListener('change', (e) => graphics.updateSetting('fpsLimit', Number(e.target.value)));
+elGfxResScale?.addEventListener('input', (e) => graphics.updateSetting('resolutionScale', Number(e.target.value) / 100));
+elGfxShadows?.addEventListener('change', (e) => graphics.updateSetting('shadows', e.target.value));
+elGfxClouds?.addEventListener('change', (e) => graphics.updateSetting('clouds', e.target.value));
+elGfxScenery?.addEventListener('change', (e) => graphics.updateSetting('scenery', e.target.value));
+elGfxAniso?.addEventListener('change', (e) => graphics.updateSetting('anisotropy', Number(e.target.value)));
+elGfxDrawDist?.addEventListener('input', (e) => graphics.updateSetting('drawDistance', Number(e.target.value)));
+elGfxIbl?.addEventListener('change', (e) => graphics.updateSetting('ibl', e.target.checked));
+elGfxBlur?.addEventListener('change', (e) => graphics.updateSetting('hudBlur', e.target.checked));
+elGfxShowFps?.addEventListener('change', (e) => graphics.updateSetting('showFps', e.target.checked));
+
 camCtrl.onModeChange = (idx) => {
   elCamera.value = String(idx);
   // In 1st-Person Cockpit View, cleanly hide the floating 2D PFD & 2D ECAM overlays so the
@@ -194,6 +309,10 @@ camCtrl.onModeChange = (idx) => {
   const ecamPanel = document.getElementById('ecam-panel');
   if (pfdPanel) pfdPanel.classList.toggle('hidden', isCockpit);
   if (ecamPanel) ecamPanel.classList.toggle('compact-cockpit', isCockpit);
+  if (isCockpit) {
+    lastPfdRenderMs = 0;
+    cockpitDisplays.lastUpdateMs = 0;
+  }
 };
 
 function loadScenario(id, keepPaused = false) {
@@ -457,94 +576,115 @@ function showScorecard(res) {
   elScoreMod.classList.remove('hidden');
 }
 
-function updateHUD() {
-  // Top telemetry ribbon
-  const distKm = physics.distToThresholdM / 1000;
-  document.getElementById('val-dist').textContent = distKm >= 0
-    ? `${distKm.toFixed(2)} km`
-    : `PAS ${Math.round(-physics.distToThresholdM)} m`;
-  document.getElementById('val-agl').textContent = `${Math.round(physics.aglM * 3.28084)} ft`;
-  document.getElementById('val-vsi').textContent = `${physics.vsiFpm >= 0 ? '+' : ''}${Math.round(physics.vsiFpm)} fpm`;
-  document.getElementById('val-wind').textContent = `${String(physics.windFromDeg).padStart(3, '0')}° / ${physics.windSpeedKt} kt`;
-  document.getElementById('val-gload').textContent = `${physics.gLoad.toFixed(2)} G`;
-  document.getElementById('val-phase').textContent = physics.phase;
+let lastPfdRenderMs = 0;
+let lastHudDomMs = 0;
 
-  // PFD Footer & Glide status
-  document.getElementById('val-gs').textContent  = String(Math.round(physics.groundSpeedKt));
-  document.getElementById('val-aoa').textContent = `${physics.aoaDeg.toFixed(1)}°`;
-  document.getElementById('val-hdg').textContent = `${String(Math.round(physics.headingDeg)).padStart(3, '0')}°`;
+function updateHUD(now = performance.now()) {
+  const s = graphics.settings;
+  const hudIntervalMs = (s.preset === 'low' || isMobileMode) ? 50 : 33; // ~20-30 Hz DOM writes
+  const shouldUpdateDom = (now - lastHudDomMs) >= hudIntervalMs;
 
-  const gsEl = document.getElementById('pfd-gs-status');
-  if (physics.onGround) {
-    gsEl.textContent = 'ON GROUND'; gsEl.style.color = '#38bdf8';
-  } else if (Math.abs(physics.gsDev) < 0.45 && Math.abs(physics.locDev) < 0.45) {
-    gsEl.textContent = 'ON GLIDE (2W/2R)'; gsEl.style.color = '#2ef28a';
-  } else if (physics.gsDev < -0.45) {
-    gsEl.textContent = 'TOO HIGH'; gsEl.style.color = '#ffaa22';
-  } else if (physics.gsDev > 0.45) {
-    gsEl.textContent = 'TOO LOW'; gsEl.style.color = '#ff3b4e';
-  } else {
-    gsEl.textContent = 'ALIGN LOC'; gsEl.style.color = '#ffaa22';
+  if (shouldUpdateDom) {
+    lastHudDomMs = now;
+
+    // Top telemetry ribbon
+    const distKm = physics.distToThresholdM / 1000;
+    document.getElementById('val-dist').textContent = distKm >= 0
+      ? `${distKm.toFixed(2)} km`
+      : `PAS ${Math.round(-physics.distToThresholdM)} m`;
+    document.getElementById('val-agl').textContent = `${Math.round(physics.aglM * 3.28084)} ft`;
+    document.getElementById('val-vsi').textContent = `${physics.vsiFpm >= 0 ? '+' : ''}${Math.round(physics.vsiFpm)} fpm`;
+    document.getElementById('val-wind').textContent = `${String(physics.windFromDeg).padStart(3, '0')}° / ${physics.windSpeedKt} kt`;
+    document.getElementById('val-gload').textContent = `${physics.gLoad.toFixed(2)} G`;
+    document.getElementById('val-phase').textContent = physics.phase;
+
+    // PFD Footer & Glide status
+    document.getElementById('val-gs').textContent  = String(Math.round(physics.groundSpeedKt));
+    document.getElementById('val-aoa').textContent = `${physics.aoaDeg.toFixed(1)}°`;
+    document.getElementById('val-hdg').textContent = `${String(Math.round(physics.headingDeg)).padStart(3, '0')}°`;
+
+    const gsEl = document.getElementById('pfd-gs-status');
+    if (physics.onGround) {
+      gsEl.textContent = 'ON GROUND'; gsEl.style.color = '#38bdf8';
+    } else if (Math.abs(physics.gsDev) < 0.45 && Math.abs(physics.locDev) < 0.45) {
+      gsEl.textContent = 'ON GLIDE (2W/2R)'; gsEl.style.color = '#2ef28a';
+    } else if (physics.gsDev < -0.45) {
+      gsEl.textContent = 'TOO HIGH'; gsEl.style.color = '#ffaa22';
+    } else if (physics.gsDev > 0.45) {
+      gsEl.textContent = 'TOO LOW'; gsEl.style.color = '#ff3b4e';
+    } else {
+      gsEl.textContent = 'ALIGN LOC'; gsEl.style.color = '#ffaa22';
+    }
+
+    // Desktop ECAM Engine & Systems (skip DOM writes when hidden in Mobile Mode!)
+    if (!isMobileMode) {
+      const n1Pct = Math.round(physics.n1 * 100);
+      document.getElementById('val-n1-l').textContent = `${n1Pct}%`;
+      document.getElementById('val-n1-r').textContent = `${n1Pct}%`;
+      document.getElementById('bar-n1-l').style.width = `${n1Pct}%`;
+      document.getElementById('bar-n1-r').style.width = `${n1Pct}%`;
+      elThrottle.value = String(Math.round(physics.input.throttle * 100));
+
+      const revBadge = document.getElementById('rev-badge');
+      revBadge.className = physics.reverserPos > 0.25 ? 'badge-rev' : 'badge-off';
+      revBadge.textContent = physics.reverserPos > 0.25 ? 'REV OPEN' : 'REV';
+
+      document.getElementById('bar-spoiler').style.width = `${Math.round(physics.spoilersPos * 100)}%`;
+      document.getElementById('ecam-flex').textContent = `WING FLEX: ${physics.wingFlex >= 0 ? '+' : ''}${physics.wingFlex.toFixed(2)}`;
+
+      // 3-Green Landing Gear Lights
+      const gearCls = physics.gearPos > 0.96 ? 'down' : (physics.gearPos < 0.04 ? 'up' : 'moving');
+      for (const id of ['gl-l', 'gl-n', 'gl-r']) {
+        document.getElementById(id).className = `g-tri ${gearCls}`;
+      }
+
+      // Live 3-Leg Oleo Compression Bars
+      document.getElementById('oleo-l').style.width = `${Math.round(physics.gearState.mainL.compression * 100)}%`;
+      document.getElementById('oleo-n').style.width = `${Math.round(physics.gearState.nose.compression * 100)}%`;
+      document.getElementById('oleo-r').style.width = `${Math.round(physics.gearState.mainR.compression * 100)}%`;
+    }
+
+    // Dynamic Cockpit Warnings / Alerts
+    const aglFt = physics.aglM * 3.28084;
+    if (physics.stallWarning) {
+      elAlert.textContent = '⚠ STALL — ZWIĘKSZ CIĄG I OPUŚĆ NOS!';
+      elAlert.className = 'danger';
+    } else if (physics.overspeedWarning) {
+      elAlert.textContent = '⚠ OVERSPEED / VFE — ZMNIEJSZ PRĘDKOŚĆ!';
+      elAlert.className = 'danger';
+    } else if (physics.gearPos < 0.9 && aglFt < 500 && !physics.onGround && physics.vsiFpm < -100) {
+      elAlert.textContent = '⚠ TOO LOW GEAR — WYPUŚĆ PODWOZIE [G]!';
+      elAlert.className = 'danger';
+    } else if (!physics.anyMainOnGround && aglFt < 35 && aglFt > 3 && physics.input.throttle > 0.15 && physics.phase !== 'TAKEOFF') {
+      elAlert.textContent = 'RETARD! ŚCIĄGNIJ CIĄG NA IDLE [0] I WYRÓWNAJ (FLARE)';
+      elAlert.className = 'warn';
+    } else if (physics.phase === 'ROLLOUT' && !physics.anyMainOnGround && physics.aglM > 0.35 && physics.touchdownData) {
+      elAlert.textContent = `⚠ ODBICIE (BOUNCE #${physics.bounceCount + 1}) · -${physics.touchdownData.fpm} FPM! UTRZYMAJ NOS I POSADŹ PONOWNIE!`;
+      elAlert.className = 'warn';
+    } else if (physics.phase === 'ROLLOUT' && physics.gearCollapsed && physics.groundSpeedKt > 20) {
+      elAlert.textContent = `⚠ BARDZO TWARDE PRZYZIEMIENIE (-${physics.touchdownData?.fpm || 0} FPM)! WYHAMUJ SAMOLOT DO ZERA [X] / [B]!`;
+      elAlert.className = 'danger';
+    } else if (physics.phase === 'ROLLOUT' && physics.touchdownData && physics.groundSpeedKt > 50) {
+      const bTxt = physics.bounceCount > 0 ? ` (BOUNCE ×${physics.bounceCount})` : '';
+      elAlert.textContent = `PRZYZIEMIENIE: -${physics.touchdownData.fpm} FPM${bTxt} · WŁĄCZ ODWRACACZE [X] I HAMUJ [B]!`;
+      elAlert.className = 'ok';
+    } else {
+      elAlert.className = 'hidden';
+    }
+
+    touchCtrl.syncVisuals(FLAP_DETENTS[physics.flapsDetent].label);
   }
 
-  // ECAM Engine & Systems
-  const n1Pct = Math.round(physics.n1 * 100);
-  document.getElementById('val-n1-l').textContent = `${n1Pct}%`;
-  document.getElementById('val-n1-r').textContent = `${n1Pct}%`;
-  document.getElementById('bar-n1-l').style.width = `${n1Pct}%`;
-  document.getElementById('bar-n1-r').style.width = `${n1Pct}%`;
-  elThrottle.value = String(Math.round(physics.input.throttle * 100));
-
-  const revBadge = document.getElementById('rev-badge');
-  revBadge.className = physics.reverserPos > 0.25 ? 'badge-rev' : 'badge-off';
-  revBadge.textContent = physics.reverserPos > 0.25 ? 'REV OPEN' : 'REV';
-
-  document.getElementById('bar-spoiler').style.width = `${Math.round(physics.spoilersPos * 100)}%`;
-  document.getElementById('ecam-flex').textContent = `WING FLEX: ${physics.wingFlex >= 0 ? '+' : ''}${physics.wingFlex.toFixed(2)}`;
-
-  // 3-Green Landing Gear Lights
-  const gearCls = physics.gearPos > 0.96 ? 'down' : (physics.gearPos < 0.04 ? 'up' : 'moving');
-  for (const id of ['gl-l', 'gl-n', 'gl-r']) {
-    document.getElementById(id).className = `g-tri ${gearCls}`;
+  // Render 2D Airbus PFD at configured Hz; ONLY upload 3D Cockpit LCD textures when in 1PP Cockpit View!
+  const isCockpitView = (camCtrl.mode === 2);
+  const pfdHz = isCockpitView ? (s.cockpitHudHz || 30) : (s.pfdHz || 30);
+  if (now - lastPfdRenderMs >= 1000 / Math.max(10, pfdHz)) {
+    lastPfdRenderMs = now;
+    pfd.render(physics);
   }
-
-  // Live 3-Leg Oleo Compression Bars
-  document.getElementById('oleo-l').style.width = `${Math.round(physics.gearState.mainL.compression * 100)}%`;
-  document.getElementById('oleo-n').style.width = `${Math.round(physics.gearState.nose.compression * 100)}%`;
-  document.getElementById('oleo-r').style.width = `${Math.round(physics.gearState.mainR.compression * 100)}%`;
-
-  // Dynamic Cockpit Warnings / Alerts
-  const aglFt = physics.aglM * 3.28084;
-  if (physics.stallWarning) {
-    elAlert.textContent = '⚠ STALL — ZWIĘKSZ CIĄG I OPUŚĆ NOS!';
-    elAlert.className = 'danger';
-  } else if (physics.overspeedWarning) {
-    elAlert.textContent = '⚠ OVERSPEED / VFE — ZMNIEJSZ PRĘDKOŚĆ!';
-    elAlert.className = 'danger';
-  } else if (physics.gearPos < 0.9 && aglFt < 500 && !physics.onGround && physics.vsiFpm < -100) {
-    elAlert.textContent = '⚠ TOO LOW GEAR — WYPUŚĆ PODWOZIE [G]!';
-    elAlert.className = 'danger';
-  } else if (!physics.anyMainOnGround && aglFt < 35 && aglFt > 3 && physics.input.throttle > 0.15 && physics.phase !== 'TAKEOFF') {
-    elAlert.textContent = 'RETARD! ŚCIĄGNIJ CIĄG NA IDLE [0] I WYRÓWNAJ (FLARE)';
-    elAlert.className = 'warn';
-  } else if (physics.phase === 'ROLLOUT' && !physics.anyMainOnGround && physics.aglM > 0.35 && physics.touchdownData) {
-    elAlert.textContent = `⚠ ODBICIE (BOUNCE #${physics.bounceCount + 1}) · -${physics.touchdownData.fpm} FPM! UTRZYMAJ NOS I POSADŹ PONOWNIE!`;
-    elAlert.className = 'warn';
-  } else if (physics.phase === 'ROLLOUT' && physics.gearCollapsed && physics.groundSpeedKt > 20) {
-    elAlert.textContent = `⚠ BARDZO TWARDE PRZYZIEMIENIE (-${physics.touchdownData?.fpm || 0} FPM)! WYHAMUJ SAMOLOT DO ZERA [X] / [B]!`;
-    elAlert.className = 'danger';
-  } else if (physics.phase === 'ROLLOUT' && physics.touchdownData && physics.groundSpeedKt > 50) {
-    const bTxt = physics.bounceCount > 0 ? ` (BOUNCE ×${physics.bounceCount})` : '';
-    elAlert.textContent = `PRZYZIEMIENIE: -${physics.touchdownData.fpm} FPM${bTxt} · WŁĄCZ ODWRACACZE [X] I HAMUJ [B]!`;
-    elAlert.className = 'ok';
-  } else {
-    elAlert.className = 'hidden';
+  if (isCockpitView) {
+    cockpitDisplays.update(physics, now, s.cockpitHudHz || 30);
   }
-
-  // Render Airbus PFD Canvas & LIVE 3D Cockpit LCD Textures (PFD, ND, Upper ECAM, Lower SD!)
-  pfd.render(physics);
-  cockpitDisplays.update(physics);
-  touchCtrl.syncVisuals(FLAP_DETENTS[physics.flapsDetent].label);
 
   // Trigger Post-Landing Scorecard ONLY once pilot brings the aircraft to a complete STOP!
   if (!scoreShown && physics.phase === 'STOPPED') {
@@ -554,11 +694,26 @@ function updateHUD() {
 }
 
 // Handle Window Resize & Mobile Orientation Changes
+const elTopBar = document.getElementById('top-bar');
+const syncTopBarOffset = () => {
+  if (!elTopBar) return;
+  const rect = elTopBar.getBoundingClientRect();
+  if (rect.height > 0) {
+    document.documentElement.style.setProperty('--hud-top', `${Math.ceil(rect.bottom + 8)}px`);
+  }
+};
+if (typeof ResizeObserver !== 'undefined' && elTopBar) {
+  new ResizeObserver(syncTopBarOffset).observe(elTopBar);
+}
+syncTopBarOffset();
+
 const onViewportChange = () => {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
+  renderer.setPixelRatio(graphics.getEffectivePixelRatio());
   renderer.setSize(window.innerWidth, window.innerHeight);
   updateOrientationGuard();
+  syncTopBarOffset();
 };
 window.addEventListener('resize', onViewportChange);
 window.addEventListener('orientationchange', onViewportChange);
@@ -588,8 +743,23 @@ async function init() {
     }, 300);
 
     let lastTime = performance.now();
+    let lastRenderMs = lastTime;
+    let fpsFrames = 0;
+    let fpsSampleStart = lastTime;
+
     function animate(now) {
       requestAnimationFrame(animate);
+
+      // Configurable FPS Limiter (saves battery & prevents thermal throttling on phones!)
+      const fpsLimit = graphics.settings.fpsLimit;
+      if (fpsLimit > 0) {
+        const minFrameMs = 1000 / fpsLimit;
+        if (now - lastRenderMs < minFrameMs - 0.8) {
+          return;
+        }
+        lastRenderMs = now;
+      }
+
       const dt = Math.min(0.05, (now - lastTime) / 1000);
       lastTime = now;
 
@@ -602,8 +772,23 @@ async function init() {
         sound.update(physics, dt);
       }
       camCtrl.update(physics, dt);
-      updateHUD();
+      updateHUD(now);
       renderer.render(scene, camera);
+
+      // Live FPS counter update (~2.2 Hz)
+      if (graphics.settings.showFps && elFpsBadge) {
+        fpsFrames++;
+        const elapsed = now - fpsSampleStart;
+        if (elapsed >= 450) {
+          const fps = Math.round((fpsFrames * 1000) / elapsed);
+          const capTxt = fpsLimit > 0 ? ` / ${fpsLimit}` : '';
+          elFpsBadge.textContent = `${fps} FPS${capTxt}`;
+          elFpsBadge.classList.toggle('fps-low', fps < 25);
+          elFpsBadge.classList.toggle('fps-mid', fps >= 25 && fps < 45);
+          fpsFrames = 0;
+          fpsSampleStart = now;
+        }
+      }
     }
     requestAnimationFrame(animate);
   } catch (err) {

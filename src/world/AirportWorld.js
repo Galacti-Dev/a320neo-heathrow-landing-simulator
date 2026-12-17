@@ -35,7 +35,19 @@ export class AirportWorld {
     this.rabbitStrobes = [];    // Sequential flashing approach strobes on 27R
     this.towerBeacon = null;    // Flashing red obstacle beacon atop 87 m ATC Tower
     this.smokeParticles = [];
+    this.maxSmokeParticles = 45;
     this.cloudGroup = new THREE.Group();
+    this.cloudClusters = [];
+    this.managedTextures = [];
+    this.parkedAirlinersGroup = null;
+    this.housesInst = null;
+    this.treesInst = null;
+    this.fullHouseCount = 0;
+    this.fullTreeCount = 0;
+    this.skylineGroup = null;
+    this.swellsGroup = null;
+    this.iblEnabled = true;
+    this.currentWeatherKey = 'sunset';
 
     this._setupSkyAndLights();
     this._buildTerrainAndRunways();
@@ -52,11 +64,12 @@ export class AirportWorld {
     this.pmremGenerator.compileEquirectangularShader();
     this.envRT = null;
 
-    // Atmospheric Gradient Sky Dome
-    const skyGeo = new THREE.SphereGeometry(22000, 32, 20);
+    // Atmospheric Gradient Sky Dome (depthTest=false & renderOrder=-1000 so it never clips at low draw distance or fights depth!)
+    const skyGeo = new THREE.SphereGeometry(1200, 28, 18);
     this.skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
+      depthTest: false,
       uniforms: {
         uTopColor:     { value: new THREE.Color(0x1b3058) },
         uHorizonColor: { value: new THREE.Color(0xf0a068) },
@@ -68,7 +81,7 @@ export class AirportWorld {
         varying vec3 vWorldPos;
         void main() {
           vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWorldPos = wp.xyz;
+          vWorldPos = position;
           gl_Position = projectionMatrix * viewMatrix * wp;
         }
       `,
@@ -93,6 +106,8 @@ export class AirportWorld {
       `,
     });
     this.skyMesh = new THREE.Mesh(skyGeo, this.skyMat);
+    this.skyMesh.renderOrder = -1000;
+    this.skyMesh.frustumCulled = false;
     this.scene.add(this.skyMesh);
 
     this.scene.fog = new THREE.FogExp2(0xd8a17d, 0.00010);
@@ -141,6 +156,7 @@ export class AirportWorld {
   }
 
   applyWeather(weatherKey) {
+    this.currentWeatherKey = weatherKey;
     const theme = WEATHER_THEMES[weatherKey] || WEATHER_THEMES.sunset;
     this.nightFactor = theme.lightsNightFactor;
 
@@ -158,22 +174,26 @@ export class AirportWorld {
     this.sunOffset = shadowDir.multiplyScalar(115);
 
     this.sunLight.color.setHex(theme.sunColor);
-    this.sunLight.intensity = theme.sunIntensity * 0.88;
+    this.sunLight.intensity = theme.sunIntensity * (this.iblEnabled ? 0.88 : 1.05);
 
     this.fillLight.color.setHex(theme.hemiSky);
-    this.fillLight.intensity = weatherKey === 'night' ? 0.35 : 0.78;
+    this.fillLight.intensity = weatherKey === 'night' ? 0.35 : (this.iblEnabled ? 0.78 : 0.95);
     this.fillLight.position.copy(sunDir).multiplyScalar(-90);
     this.fillLight.position.y = 45;
 
     this.hemiLight.color.setHex(theme.hemiSky);
     this.hemiLight.groundColor.setHex(theme.hemiGround);
-    this.hemiLight.intensity = theme.hemiIntensity * 1.15;
+    this.hemiLight.intensity = theme.hemiIntensity * (this.iblEnabled ? 1.15 : 1.45);
 
     this.scene.fog.color.setHex(theme.fogColor);
     this.scene.fog.density = theme.fogDensity;
     this.renderer.toneMappingExposure = theme.exposure;
 
-    this._rebuildEnvironmentIBL(theme, sunDir);
+    if (this.iblEnabled) {
+      this._rebuildEnvironmentIBL(theme, sunDir);
+    } else {
+      this.scene.environment = null;
+    }
 
     const cloudCol = new THREE.Color(theme.skyHorizon).lerp(new THREE.Color(0xffffff), weatherKey === 'night' ? 0.08 : 0.55);
     this.cloudGroup.traverse((c) => {
@@ -185,8 +205,10 @@ export class AirportWorld {
   }
 
   _createRunwayTexture(eastNum = '27', eastLetter = 'R', westNum = '09', westLetter = 'L', lenM = EGLL_RWY_LEN) {
-    // High-res UK/ICAO Heathrow runway asphalt texture (512 × 4096 stretched cleanly along runway length)
-    const W = 512, H = 4096;
+    // High-res UK/ICAO Heathrow runway asphalt texture (safely clamped to device maxTextureSize for mobile GPUs!)
+    const maxTex = this.renderer.capabilities.maxTextureSize || 2048;
+    const W = 512;
+    const H = Math.min(4096, maxTex >= 4096 ? 4096 : 2048);
     const cv = document.createElement('canvas');
     cv.width = W; cv.height = H;
     const ctx = cv.getContext('2d');
@@ -194,13 +216,14 @@ export class AirportWorld {
     ctx.fillStyle = '#2a2e33';
     ctx.fillRect(0, 0, W, H);
 
-    // Realistic weathered British asphalt grain
-    for (let i = 0; i < 20000; i++) {
+    // Subtle weathered British asphalt grain (low contrast to avoid grazing-angle shimmer on mobile)
+    const grainCount = H >= 4096 ? 12000 : 6000;
+    for (let i = 0; i < grainCount; i++) {
       const x = Math.random() * W;
       const y = Math.random() * H;
-      const g = 36 + Math.floor(Math.random() * 24);
+      const g = 39 + Math.floor(Math.random() * 14);
       ctx.fillStyle = `rgb(${g},${g + 2},${g + 4})`;
-      ctx.fillRect(x, y, 2, 4);
+      ctx.fillRect(x, y, 3, 5);
     }
 
     const zToY = (distFromEastM) => H * (1 - distFromEastM / lenM);
@@ -246,7 +269,8 @@ export class AirportWorld {
       ctx.save();
       ctx.translate(W * 0.5, zToY(zCenter));
       if (flipped) ctx.rotate(Math.PI);
-      ctx.scale(1.0, 2.35);
+      const yScale = (H / 4096) * 2.35;
+      ctx.scale(1.0, yScale);
       ctx.font = 'bold 68px sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -284,8 +308,12 @@ export class AirportWorld {
     }
 
     const tex = new THREE.CanvasTexture(cv);
-    tex.anisotropy = Math.min(16, this.renderer.capabilities.getMaxAnisotropy());
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     tex.colorSpace = THREE.SRGBColorSpace;
+    this.managedTextures.push(tex);
     return tex;
   }
 
@@ -301,57 +329,108 @@ export class AirportWorld {
     rg.addColorStop(1.0, '#e8e8e8');
     rctx.fillStyle = rg;
     rctx.fillRect(0, 0, 128, 512);
-    return new THREE.CanvasTexture(rghCv);
+    const tex = new THREE.CanvasTexture(rghCv);
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    this.managedTextures.push(tex);
+    return tex;
   }
 
   _createGrassTexture() {
-    // Lush British Thames Valley airfield grass with mowed stripes
+    // Lush British Thames Valley airfield grass with smooth mowed stripes (anti-shimmer for mobile mipmaps)
     const cv = document.createElement('canvas');
     cv.width = 512; cv.height = 512;
     const ctx = cv.getContext('2d');
     ctx.fillStyle = '#385230';
     ctx.fillRect(0, 0, 512, 512);
-    for (let i = 0; i < 16; i++) {
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(68,98,54,0.20)' : 'rgba(38,58,32,0.20)';
-      ctx.fillRect(i * 32, 0, 32, 512);
+    for (let i = 0; i < 8; i++) {
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(66,94,52,0.16)' : 'rgba(40,60,34,0.16)';
+      ctx.fillRect(i * 64, 0, 64, 512);
     }
-    for (let i = 0; i < 6000; i++) {
+    for (let i = 0; i < 3200; i++) {
       const x = Math.random() * 512, y = Math.random() * 512;
-      const g = 52 + Math.floor(Math.random() * 44);
-      ctx.fillStyle = `rgb(${Math.floor(g * 0.70)},${g},${Math.floor(g * 0.52)})`;
-      ctx.fillRect(x, y, 3, 3);
+      const g = 60 + Math.floor(Math.random() * 22);
+      ctx.fillStyle = `rgba(${Math.floor(g * 0.70)},${g},${Math.floor(g * 0.52)},0.45)`;
+      ctx.fillRect(x, y, 4, 4);
     }
     const tex = new THREE.CanvasTexture(cv);
     tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(220, 220);
+    tex.repeat.set(140, 140);
+    tex.generateMipmaps = true;
+    tex.minFilter = THREE.LinearMipmapLinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
     tex.colorSpace = THREE.SRGBColorSpace;
+    this.managedTextures.push(tex);
     return tex;
   }
 
   _buildTerrainAndRunways() {
-    // 1. Flat Thames Valley Airfield Ground Plain (32 km × 32 km, Y = -0.07 m)
+    // Layered ground geometry with explicit Y separation + polygonOffset + renderOrder
+    // to eliminate Z-fighting & flickering completely on 16-bit and 24-bit mobile depth buffers!
+
+    // 1. Flat Thames Valley Airfield Ground Plain (34 km × 34 km, Y = -0.36 m)
     const ground = new THREE.Mesh(
       new THREE.PlaneGeometry(34000, 34000),
-      new THREE.MeshStandardMaterial({ map: this._createGrassTexture(), roughness: 0.95, metalness: 0.0 })
+      new THREE.MeshStandardMaterial({
+        map: this._createGrassTexture(),
+        roughness: 0.95,
+        metalness: 0.0,
+        polygonOffset: true,
+        polygonOffsetFactor: 4,
+        polygonOffsetUnits: 4,
+      })
     );
     ground.rotation.x = -Math.PI / 2;
-    ground.position.set(-700, -0.07, -1950);
+    ground.position.set(-700, -0.36, -1950);
     ground.receiveShadow = true;
+    ground.renderOrder = 0;
     this.scene.add(ground);
 
     const rghTex = this._createRoughnessMap();
-    const shoulderMat = new THREE.MeshStandardMaterial({ color: 0x34383f, roughness: 0.92 });
-    const twyMat      = new THREE.MeshStandardMaterial({ color: 0x3b4047, roughness: 0.88 });
-    const apronMat    = new THREE.MeshStandardMaterial({ color: 0x62676e, roughness: 0.85 });
-    const yelMat      = new THREE.MeshBasicMaterial({ color: 0xf0be26 });
+    const apronMat = new THREE.MeshStandardMaterial({
+      color: 0x62676e,
+      roughness: 0.85,
+      polygonOffset: true,
+      polygonOffsetFactor: 3,
+      polygonOffsetUnits: 3,
+    });
+    const shoulderMat = new THREE.MeshStandardMaterial({
+      color: 0x34383f,
+      roughness: 0.92,
+      polygonOffset: true,
+      polygonOffsetFactor: 2,
+      polygonOffsetUnits: 2,
+    });
+    const twyCrossMat = new THREE.MeshStandardMaterial({
+      color: 0x3b4047,
+      roughness: 0.88,
+      polygonOffset: true,
+      polygonOffsetFactor: 1.5,
+      polygonOffsetUnits: 1.5,
+    });
+    const twyMat = new THREE.MeshStandardMaterial({
+      color: 0x3b4047,
+      roughness: 0.88,
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+    const yelMat = new THREE.MeshBasicMaterial({
+      color: 0xf0be26,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
 
-    const addFlat = (w, l, x, z, y, mat, rotY = 0, recvShadow = true) => {
+    const addFlat = (w, l, x, z, y, mat, rotY = 0, recvShadow = true, order = 2) => {
       const m = new THREE.Mesh(new THREE.PlaneGeometry(w, l), mat);
       m.rotation.order = 'YXZ';
       m.rotation.x = -Math.PI / 2;
       m.rotation.y = rotY;
       m.position.set(x, y, z);
       m.receiveShadow = recvShadow;
+      m.renderOrder = order;
       this.scene.add(m);
       return m;
     };
@@ -363,10 +442,13 @@ export class AirportWorld {
       roughness: 0.78,
       metalness: 0.06,
       envMapIntensity: 0.9,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     });
-    addFlat(EGLL_RWY_WIDTH, EGLL_RWY_LEN, 0, -EGLL_RWY_LEN / 2, 0.0, rwy27RMat, 0, true);
+    addFlat(EGLL_RWY_WIDTH, EGLL_RWY_LEN, 0, -EGLL_RWY_LEN / 2, 0.0, rwy27RMat, 0, true, 7);
     // Shoulders (7.5 m each side) & Blast Pads
-    addFlat(66, EGLL_RWY_LEN + 140, 0, -EGLL_RWY_LEN / 2, -0.025, shoulderMat, 0, true);
+    addFlat(66, EGLL_RWY_LEN + 140, 0, -EGLL_RWY_LEN / 2, -0.16, shoulderMat, 0, true, 2);
 
     // 3. PARALLEL SOUTHERN RUNWAY 27L / 09R (3,660 m × 50 m at EXACT Heathrow separation X = -1,415 m!)
     const len27L = 3660;
@@ -377,52 +459,55 @@ export class AirportWorld {
       roughnessMap: rghTex,
       roughness: 0.80,
       metalness: 0.05,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
     });
-    addFlat(50, len27L, -1415, zMid27L, -0.002, rwy27LMat, 0, false);
-    addFlat(66, len27L + 130, -1415, zMid27L, -0.028, shoulderMat, 0, false);
+    addFlat(50, len27L, -1415, zMid27L, -0.01, rwy27LMat, 0, false, 6);
+    addFlat(66, len27L + 130, -1415, zMid27L, -0.16, shoulderMat, 0, false, 2);
 
     // 4. Heathrow Taxiway Network!
-    // Parallel Northern Taxiways: Alpha (X = -155 m south of 27R) & Bravo (X = -245 m) + Northern Perimeter (X = +155 m)
+    // Parallel Northern Taxiways: Alpha (X = -155 m south of 27R) & Bravo (X = -245 m) + Northern Perimeter (X = +145 m)
     for (const tx of [-155, -245, +145, -1255, -1570]) {
-      addFlat(25, 3860, tx, -1950, -0.018, twyMat, 0, false);
-      addFlat(0.55, 3840, tx, -1950, -0.006, yelMat, 0, false);
+      addFlat(25, 3860, tx, -1950, -0.06, twyMat, 0, false, 4);
+      addFlat(0.55, 3840, tx, -1950, -0.025, yelMat, 0, false, 5);
     }
 
     // Standard 90° Connectors + Iconic 30° High-Speed Rapid Exit Taxiways (RETs) off RWY 27R toward Central Terminals!
     for (const cz of [-40, -520, -1100, -2950, -3450, -3865]) {
-      addFlat(290, 24, -125, cz, -0.020, twyMat, 0, true);
+      addFlat(290, 24, -125, cz, -0.09, twyCrossMat, 0, true, 3);
     }
     // 30° High-Speed RETs (angled west toward -Z for landing aircraft vacating 27R to the south/left!)
     for (const rz of [-1580, -2050, -2480]) {
-      addFlat(210, 24, -85, rz, -0.019, twyMat, THREE.MathUtils.degToRad(32), true);
-      addFlat(205, 0.55, -85, rz, -0.007, yelMat, THREE.MathUtils.degToRad(32), false);
+      addFlat(210, 24, -85, rz, -0.075, twyMat, THREE.MathUtils.degToRad(32), true, 4);
+      addFlat(205, 0.55, -85, rz, -0.028, yelMat, THREE.MathUtils.degToRad(32), false, 5);
     }
     // North perimeter connectors
     for (const cz of [-40, -1200, -2400, -3865]) {
-      addFlat(145, 22, +78, cz, -0.020, twyMat, 0, true);
+      addFlat(145, 22, +78, cz, -0.09, twyCrossMat, 0, true, 3);
     }
     // North-South Crossfield Taxiways (connecting 27R <-> Central Terminal Area <-> 27L!)
     for (const cz of [-250, -1020, -2380, -3780]) {
-      addFlat(1420, 28, -710, cz, -0.022, twyMat, 0, false);
-      addFlat(1400, 0.6, -710, cz, -0.008, yelMat, 0, false);
+      addFlat(1420, 28, -710, cz, -0.12, twyCrossMat, 0, false, 3);
+      addFlat(1400, 0.6, -710, cz, -0.032, yelMat, 0, false, 5);
     }
 
     // 5. Massive Concrete Aprons (Central Terminal Area T2/T3, Terminal 5 West Apron, Terminal 4 South Apron, East BA Maintenance)
-    addFlat(920, 1420, -700, -1720, -0.024, apronMat, 0, false); // Central Terminal Area (T2 + T3 + ATC Tower)
-    addFlat(940, 1320, -710, -3150, -0.024, apronMat, 0, false); // Terminal 5 (T5A/B/C) Ramp
-    addFlat(480, 920, -1820, -1420, -0.024, apronMat, 0, false); // Terminal 4 Ramp (South of 27L)
-    addFlat(360, 620, -490, -520,   -0.024, apronMat, 0, false); // East Maintenance Base (BA Hangars)
-    addFlat(210, 880, +270, -1750,  -0.024, apronMat, 0, false); // North Side Apron / Bath Rd Ramp
+    addFlat(920, 1420, -700, -1720, -0.24, apronMat, 0, false, 1); // Central Terminal Area (T2 + T3 + ATC Tower)
+    addFlat(940, 1320, -710, -3150, -0.24, apronMat, 0, false, 1); // Terminal 5 (T5A/B/C) Ramp
+    addFlat(480, 920, -1820, -1420, -0.24, apronMat, 0, false, 1); // Terminal 4 Ramp (South of 27L)
+    addFlat(360, 620, -490, -520,   -0.24, apronMat, 0, false, 1); // East Maintenance Base (BA Hangars)
+    addFlat(210, 880, +270, -1750,  -0.24, apronMat, 0, false, 1); // North Side Apron / Bath Rd Ramp
   }
 
   _buildHeathrowTerminalsAndTower() {
     const grp = new THREE.Group();
-    const concreteMat = new THREE.MeshStandardMaterial({ color: 0xd6dbe2, roughness: 0.62 });
+    const concreteMat = new THREE.MeshStandardMaterial({ color: 0xd6dbe2, roughness: 0.62, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     const silverMat   = new THREE.MeshStandardMaterial({ color: 0xbac4d0, roughness: 0.34, metalness: 0.62 });
-    const glassMat    = new THREE.MeshStandardMaterial({ color: 0x1d4260, roughness: 0.12, metalness: 0.78 });
-    const roofDarkMat = new THREE.MeshStandardMaterial({ color: 0x3d4550, roughness: 0.72 });
-    const redMat      = new THREE.MeshStandardMaterial({ color: 0xc81c28, roughness: 0.42 });
-    const baBlueMat   = new THREE.MeshStandardMaterial({ color: 0x0d2858, roughness: 0.38 });
+    const glassMat    = new THREE.MeshStandardMaterial({ color: 0x1d4260, roughness: 0.12, metalness: 0.78, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+    const roofDarkMat = new THREE.MeshStandardMaterial({ color: 0x3d4550, roughness: 0.72, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+    const redMat      = new THREE.MeshStandardMaterial({ color: 0xc81c28, roughness: 0.42, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+    const baBlueMat   = new THREE.MeshStandardMaterial({ color: 0x0d2858, roughness: 0.38, polygonOffset: true, polygonOffsetFactor: -1.5, polygonOffsetUnits: -1.5 });
     const warmWindow  = new THREE.MeshBasicMaterial({ color: 0xffdf9e });
 
     const addBox = (w, h, d, x, y, z, mat, cast = false) => {
@@ -657,6 +742,7 @@ export class AirportWorld {
       ac.rotation.y = yaw;
       grp.add(ac);
     }
+    this.parkedAirlinersGroup = grp;
     this.scene.add(grp);
   }
 
@@ -690,15 +776,23 @@ export class AirportWorld {
 
     // 2. M25 London Orbital Motorway (running North–South right behind Terminal 5 at Z = -4,280 m)
     //    & A4 Bath Road (North perimeter at X = +520 m)
-    const roadMat = new THREE.MeshStandardMaterial({ color: 0x2f333a, roughness: 0.88 });
+    const roadMat = new THREE.MeshStandardMaterial({
+      color: 0x2f333a,
+      roughness: 0.88,
+      polygonOffset: true,
+      polygonOffsetFactor: 3,
+      polygonOffsetUnits: 3,
+    });
     const m25 = new THREE.Mesh(new THREE.PlaneGeometry(14000, 38), roadMat);
     m25.rotation.x = -Math.PI / 2;
-    m25.position.set(-700, -0.02, -4280);
+    m25.position.set(-700, -0.22, -4280);
+    m25.renderOrder = 1;
     this.scene.add(m25);
 
     const a4 = new THREE.Mesh(new THREE.PlaneGeometry(24, 10000), roadMat);
     a4.rotation.x = -Math.PI / 2;
-    a4.position.set(+520, -0.02, -1600);
+    a4.position.set(+520, -0.22, -1600);
+    a4.renderOrder = 1;
     this.scene.add(a4);
 
     // 3. West London / Hounslow / Myrtle Avenue Approach Suburbs (under 27R & 27L final approach!)
@@ -748,6 +842,8 @@ export class AirportWorld {
       housesInst.setMatrixAt(idx, dummy.matrix);
     });
     housesInst.instanceMatrix.needsUpdate = true;
+    this.housesInst = housesInst;
+    this.fullHouseCount = housePositions.length;
     this.scene.add(housesInst);
 
     // British Oak / Park Tree Clusters around Myrtle Avenue, reservoirs & perimeter!
@@ -778,9 +874,12 @@ export class AirportWorld {
       treesInst.setMatrixAt(idx, dummy.matrix);
     });
     treesInst.instanceMatrix.needsUpdate = true;
+    this.treesInst = treesInst;
+    this.fullTreeCount = treePts.length;
     this.scene.add(treesInst);
 
     // 4. Gentle Low Surrey / Berkshire Horizon Swells (very subtle — Thames Valley is flat, no sharp mountains!)
+    const swellsGrp = new THREE.Group();
     const swellMat = new THREE.MeshStandardMaterial({ color: 0x3b4d3e, roughness: 0.96, flatShading: true });
     for (const [hx, hz, rx, ry, rz] of [
       [-6500, -10500, 4800, 95, 3600],
@@ -791,22 +890,27 @@ export class AirportWorld {
       const m = new THREE.Mesh(new THREE.ConeGeometry(1, 1, 12), swellMat);
       m.scale.set(rx, ry, rz);
       m.position.set(hx, ry * 0.32, hz);
-      this.scene.add(m);
+      swellsGrp.add(m);
     }
+    this.swellsGroup = swellsGrp;
+    this.scene.add(swellsGrp);
 
     // 5. Distant Central London Skyline Silhouette far to the East (Z = +11,500 m, X = +1,400 m: The Shard + City towers!)
+    const skylineGrp = new THREE.Group();
     const skylineMat = new THREE.MeshStandardMaterial({ color: 0x4b586a, roughness: 0.65, metalness: 0.4 });
     const shard = new THREE.Mesh(new THREE.ConeGeometry(28, 310, 4), skylineMat);
     shard.position.set(1600, 155, 11500);
-    this.scene.add(shard);
+    skylineGrp.add(shard);
     for (const [bx, bz, bh, bw] of [
       [1350, 11600, 225, 42], [1850, 11400, 240, 45], [2100, 11700, 195, 38],
       [1100, 11500, 175, 40], [2450, 11550, 235, 52],
     ]) {
       const b = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, bw), skylineMat);
       b.position.set(bx, bh * 0.5, bz);
-      this.scene.add(b);
+      skylineGrp.add(b);
     }
+    this.skylineGroup = skylineGrp;
+    this.scene.add(skylineGrp);
   }
 
   _buildRunwayLighting() {
@@ -941,6 +1045,7 @@ export class AirportWorld {
         );
         cluster.add(m);
       }
+      this.cloudClusters.push(cluster);
       this.cloudGroup.add(cluster);
     }
     this.scene.add(this.cloudGroup);
@@ -962,10 +1067,84 @@ export class AirportWorld {
     }
   }
 
+  applyGraphicsSettings(settings, shadowConfig) {
+    // 1. Shadows (resolution + enable + type)
+    const maxTex = this.renderer.capabilities.maxTextureSize || 2048;
+    const wantShadows = Boolean(shadowConfig && shadowConfig.enabled);
+    this.renderer.shadowMap.enabled = wantShadows;
+    this.sunLight.castShadow = wantShadows;
+    if (wantShadows) {
+      const targetSize = Math.min(shadowConfig.size || 1024, maxTex);
+      const nextType = shadowConfig.soft ? THREE.PCFSoftShadowMap : THREE.PCFShadowMap;
+      if (this.renderer.shadowMap.type !== nextType) {
+        this.renderer.shadowMap.type = nextType;
+      }
+      if (this.sunLight.shadow.mapSize.x !== targetSize) {
+        this.sunLight.shadow.mapSize.set(targetSize, targetSize);
+        if (this.sunLight.shadow.map) {
+          this.sunLight.shadow.map.dispose();
+          this.sunLight.shadow.map = null;
+        }
+      }
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+
+    // 2. Texture Anisotropy (eliminates runway/grass grazing-angle shimmer cleanly)
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy() || 1;
+    const targetAniso = Math.min(Math.max(1, settings.anisotropy || 1), maxAniso);
+    for (const tex of this.managedTextures) {
+      if (tex.anisotropy !== targetAniso) {
+        tex.anisotropy = targetAniso;
+        tex.needsUpdate = true;
+      }
+    }
+
+    // 3. Clouds density
+    const cloudRatios = { off: 0, low: 0.32, medium: 0.65, high: 1.0 };
+    const ratio = cloudRatios[settings.clouds] ?? 0.65;
+    this.cloudGroup.visible = ratio > 0;
+    const visibleClouds = Math.round(this.cloudClusters.length * ratio);
+    for (let i = 0; i < this.cloudClusters.length; i++) {
+      this.cloudClusters[i].visible = i < visibleClouds;
+    }
+
+    // 4. Scenery detail (suburbs, trees, parked airliners, distant skyline)
+    const sc = settings.scenery || 'high';
+    if (this.housesInst) {
+      this.housesInst.count = sc === 'low' ? Math.round(this.fullHouseCount * 0.15)
+        : (sc === 'medium' ? Math.round(this.fullHouseCount * 0.55) : this.fullHouseCount);
+    }
+    if (this.treesInst) {
+      this.treesInst.count = sc === 'low' ? 0
+        : (sc === 'medium' ? Math.round(this.fullTreeCount * 0.45) : this.fullTreeCount);
+    }
+    if (this.parkedAirlinersGroup) {
+      this.parkedAirlinersGroup.visible = sc !== 'low';
+    }
+    if (this.skylineGroup) {
+      this.skylineGroup.visible = sc === 'high';
+    }
+    if (this.swellsGroup) {
+      this.swellsGroup.visible = sc !== 'low';
+    }
+
+    // 5. PBR Environment IBL toggle
+    const nextIbl = Boolean(settings.ibl);
+    if (this.iblEnabled !== nextIbl) {
+      this.iblEnabled = nextIbl;
+      this.applyWeather(this.currentWeatherKey);
+    }
+
+    // 6. Tire smoke particle budget
+    this.maxSmokeParticles = settings.smokeMax || 45;
+  }
+
   spawnTireSmoke(worldPos, impactFpm = 180) {
     const count = Math.min(9, Math.max(3, Math.round(impactFpm / 45)));
     let spawned = 0;
-    for (const p of this.smokeParticles) {
+    const limit = Math.min(this.smokeParticles.length, this.maxSmokeParticles);
+    for (let i = 0; i < limit; i++) {
+      const p = this.smokeParticles[i];
       if (p.age >= p.maxAge) {
         p.age = 0;
         p.maxAge = 1.6 + Math.random() * 1.2;

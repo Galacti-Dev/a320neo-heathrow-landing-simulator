@@ -120,9 +120,16 @@ export class CameraController {
   setMode(idx) {
     this.mode = ((idx % CAMERA_MODES.length) + CAMERA_MODES.length) % CAMERA_MODES.length;
     this.initialized = false;
-    // Set optimal FOV per camera mode (Cockpit: 72°, Gear Cam: 66° wide symmetric belly-cam, Exterior: 52°)
+    // Set optimal FOV & near plane per camera mode:
+    // Larger near planes in exterior cams drastically improve mobile depth precision & prevent runway Z-fighting!
     this.camera.fov = (this.mode === 2) ? 72 : (this.mode === 5 ? 66 : 52);
-    this.camera.near = (this.mode === 2 || this.mode === 5) ? 0.06 : 0.25;
+    if (this.mode === 2 || this.mode === 5) {
+      this.camera.near = 0.14;
+    } else if (this.mode === 3) {
+      this.camera.near = 0.5;
+    } else {
+      this.camera.near = 1.2;
+    }
     this.camera.updateProjectionMatrix();
     if (this.mode === 2) {
       this.cockpitYaw = 0.0;
