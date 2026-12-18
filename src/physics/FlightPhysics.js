@@ -93,10 +93,32 @@ export class FlightPhysics {
     this.autobrake = 2;           // 0=OFF, 1=LO, 2=MED, 3=MAX
     this.fbwEnabled = true;       // Airbus Normal Law Fly-By-Wire assist
     this.autothrottle = false;    // Optional A/THR speed hold
+    this.autopilot = false;       // Optional ILS APPR / Autoland (AP1+AP2)
     this.targetSpeedKt = 140;
 
-    // Engines (PW1127G-JM)
-    this.n1 = 0.55;               // 0.21 (idle) .. 0.96 (TOGA)
+    // Active Airport Runway Geometry
+    this.airportId = 'egll';
+    this.airportIcao = 'EGLL';
+    this.runwayLabel = '27R';
+    this.runwayLenM = 3902;
+    this.runwayWidthM = 50;
+    this.headingBaseDeg = 270;
+    this.ilsFreq = '110.30';
+
+    // Surface & Failures / Emergencies
+    this.surfaceCondition = 'dry'; // 'dry' | 'wet' | 'icy'
+    this.eng1Fail = false;
+    this.noReversers = false;
+    this.flapsLocked = false;
+    this.windshear = false;
+    this.windshearActive = false;
+    this.goAroundTriggered = false;
+    this.unstableApproach = false;
+
+    // Engines (PW1127G-JM — independent L/R N1 for realistic One-Engine-Out!)
+    this.n1 = 0.55;               // Mean/legacy readout
+    this.n1L = 0.55;
+    this.n1R = 0.55;
     this.fanAngle = 0;
 
     // Control Surface Deflections (visual + aerodynamic, smoothly filtered)
@@ -142,8 +164,8 @@ export class FlightPhysics {
     this.onGround = false;
     this.anyMainOnGround = false;
 
-    // Landing Assessment & Events
-    this.phase = 'APPROACH';      // APPROACH | FLARE | ROLLOUT | STOPPED | CRASHED | TAKEOFF
+    // Landing Assessment, Events & Telemetry Trace (for Scorecard Charts!)
+    this.phase = 'APPROACH';      // APPROACH | FLARE | ROLLOUT | STOPPED | CRASHED | TAKEOFF | GO_AROUND
     this.touchdownData = null;    // Recorded on first main gear touchdown!
     this.hasTakenOff = false;
     this.maxGLoad = 1.0;
@@ -151,12 +173,47 @@ export class FlightPhysics {
     this.gearCollapsed = false;
     this.runwayOverrun = false;
     this.crashedReason = null;
+    this.flightTrace = [];
+    this._traceAccum = 0;
 
     // Event callback for smoke puffs & GPWS/tire sounds
     this.onTouchdownEvent = null;
   }
 
-  reset(scenario) {
+  setAirport(airport) {
+    if (!airport) return;
+    this.airportId = airport.id;
+    this.airportIcao = airport.icao;
+    this.runwayLabel = airport.runwayLabel;
+    this.runwayLenM = airport.runwayLenM;
+    this.runwayWidthM = airport.runwayWidthM;
+    this.headingBaseDeg = airport.headingBaseDeg;
+    this.ilsFreq = airport.ilsFreq;
+  }
+
+  triggerGoAround() {
+    this.autopilot = false;
+    this.autothrottle = false;
+    this.reverserTarget = 0;
+    this.spoilersManual = 0;
+    this.input.brakes = 0;
+    this.input.throttle = 1.0;
+    if (!this.flapsLocked && this.flapsDetent > 2) {
+      this.flapsDetent = 2; // Standard A320 Go-Around: retract one notch toward CONF 2/1+F
+    }
+    this.goAroundTriggered = true;
+    this.phase = 'GO_AROUND';
+    this.touchdownData = null;
+    this.bounceCount = 0;
+    this.maxImpactFpm = 0;
+    this.gearCollapsed = false;
+    this.bellyLanding = false;
+    this.runwayOverrun = false;
+    this.crashedReason = null;
+  }
+
+  reset(scenario, airport = null) {
+    if (airport) this.setAirport(airport);
     this.simTime = 0;
     this.flapsDetent = scenario.flapsDetent;
     this.flapsPos = FLAP_DETENTS[this.flapsDetent].pos;
@@ -169,14 +226,27 @@ export class FlightPhysics {
     this.reverserPos = 0;
     this.autobrake = scenario.autobrake;
     this.autothrottle = false;
+    this.autopilot = false;
     this.targetSpeedKt = Math.max(136, scenario.airspeedKt);
+
+    this.surfaceCondition = scenario.rwySurface || 'dry';
+    this.eng1Fail = Boolean(scenario.eng1Fail);
+    this.noReversers = Boolean(scenario.noReversers);
+    this.flapsLocked = Boolean(scenario.flapsLocked);
+    this.windshear = Boolean(scenario.windshear);
+    this.windshearActive = false;
+    this.goAroundTriggered = false;
+    this.unstableApproach = false;
 
     this.windSpeedKt = scenario.windSpeedKt;
     this.windFromDeg = scenario.windFromDeg;
     this.turbulence = scenario.turbulence;
 
     this.input = { pitch: 0, roll: 0, yaw: 0, throttle: scenario.onGround ? 0.0 : 0.56, brakes: 0 };
-    this.n1 = scenario.onGround ? 0.21 : 0.58;
+    const baseN1 = scenario.onGround ? 0.21 : 0.58;
+    this.n1L = this.eng1Fail ? 0.08 : baseN1;
+    this.n1R = baseN1;
+    this.n1 = (this.n1L + this.n1R) * 0.5;
     this.angularVel.set(0, 0, 0);
     this.elevatorCmd = 0;
     this.aileronCmd = 0;
@@ -210,6 +280,8 @@ export class FlightPhysics {
     this.bellyLanding = false;
     this.runwayOverrun = false;
     this.crashedReason = null;
+    this.flightTrace = [];
+    this._traceAccum = 0;
 
     if (scenario.onGround) {
       this.position.set(scenario.lateralOffsetM, 0.08, scenario.distanceM);
@@ -242,24 +314,33 @@ export class FlightPhysics {
     }
 
     this._updateTelemetry();
+    this._recordTraceSample();
   }
 
   _getWindVector(t) {
-    // Wind direction in aviation is where wind comes FROM (degrees clockwise from North).
-    // Remember runway heading 270° is along -Z!
-    // Heading 270° -> -Z; Heading 360° (North) -> +X; Heading 180° (South) -> -X; Heading 090° -> +Z.
-    const relDeg = (this.windFromDeg - 270) * DEG_TO_RAD;
-    // Wind FROM relDeg=0 (270°, straight ahead -Z) blows TOWARD +Z (headwind slows groundspeed!)
-    // Wind FROM relDeg=+90° (360°, right +X) blows TOWARD -X (pushes plane left!)
+    // Wind direction in aviation is where wind comes FROM relative to active runway heading (-Z).
+    const relDeg = (this.windFromDeg - this.headingBaseDeg) * DEG_TO_RAD;
     const baseMs = this.windSpeedKt * KT_TO_MS;
-    // Smooth gusts scaled by turbulence
     const gust = 1.0 + this.turbulence * (0.28 * Math.sin(t * 0.73) + 0.16 * Math.sin(t * 1.91 + 1.2));
-    const altFactor = Math.min(1.0, 0.55 + 0.45 * (this.position.y / 60.0)); // slight wind shear near ground
+    const altFactor = Math.min(1.0, 0.55 + 0.45 * (this.position.y / 60.0));
     const spd = baseMs * gust * altFactor;
 
-    const wx = -Math.sin(relDeg) * spd;
-    const wz =  Math.cos(relDeg) * spd;
-    const wy = this.turbulence * 1.8 * Math.sin(t * 1.37 + 0.4) * Math.min(1.0, this.position.y / 40.0);
+    let wx = -Math.sin(relDeg) * spd;
+    let wz =  Math.cos(relDeg) * spd;
+    let wy = this.turbulence * 1.8 * Math.sin(t * 1.37 + 0.4) * Math.min(1.0, this.position.y / 40.0);
+
+    // Optional Microburst Wind Shear between 40 m and 140 m AGL!
+    if (this.windshear && this.position.y > 28 && this.position.y < 145 && this.position.z > -100 && this.position.z < 2600) {
+      const band = Math.sin(((this.position.y - 28) / 117) * Math.PI);
+      // Sudden tailwind pulse (-Z push) + downdraft sink (-Y)
+      wz -= 11.5 * band;
+      wy -= 3.8 * band;
+      wx += 3.5 * band * Math.sin(t * 1.1);
+      this.windshearActive = band > 0.35;
+    } else {
+      this.windshearActive = false;
+    }
+
     return _v3.set(wx, wy, wz);
   }
 
@@ -279,7 +360,9 @@ export class FlightPhysics {
 
     // 1. Actuate Aircraft Systems (Hydraulics & Engine Spool)
     const targetFlapPos = FLAP_DETENTS[this.flapsDetent].pos;
-    this.flapsPos += Math.sign(targetFlapPos - this.flapsPos) * Math.min(Math.abs(targetFlapPos - this.flapsPos), dt * 0.14);
+    if (!this.flapsLocked) {
+      this.flapsPos += Math.sign(targetFlapPos - this.flapsPos) * Math.min(Math.abs(targetFlapPos - this.flapsPos), dt * 0.14);
+    }
 
     // Gear hydraulic cycle (~6.5 seconds full cycle)
     this.gearPos += Math.sign(this.gearTarget - this.gearPos) * Math.min(Math.abs(this.gearTarget - this.gearPos), dt * 0.16);
@@ -296,39 +379,84 @@ export class FlightPhysics {
     // Auto-deploy ground spoilers on solid touchdown (retains partial/stows if bounced back airborne!)
     let spoilerTarget = this.spoilersManual;
     if (this.anyMainOnGround && this.spoilersArmed && this.input.throttle < 0.25 && this.groundSpeedKt > 25) {
-      // Partial deploy on initial kiss, full 100% once settled > 0.25 s on runway!
       spoilerTarget = this.groundContactTime > 0.25 ? 1.0 : 0.35;
     } else if (this.anyMainOnGround && this.input.throttle > 0.60) {
-      // Go-around (TOGA) automatically stows spoilers!
       this.spoilersManual = 0;
       spoilerTarget = 0;
     }
-    // In flight (including during a high bounce!), speedbrakes cap at 0.65 (or stow if only armed)
     const maxSpoiler = this.anyMainOnGround ? 1.0 : 0.65;
     spoilerTarget = Math.min(spoilerTarget, maxSpoiler);
     this.spoilersPos += Math.sign(spoilerTarget - this.spoilersPos) * Math.min(Math.abs(spoilerTarget - this.spoilersPos), dt * 2.2);
 
-    // Thrust Reversers (only allowed when main wheels are on ground!)
-    if (!this.anyMainOnGround || this.input.throttle > 0.25) {
+    // Thrust Reversers (only allowed when main wheels are on ground and NOT failed!)
+    if (!this.anyMainOnGround || this.input.throttle > 0.25 || this.noReversers) {
       this.reverserTarget = 0;
     }
     this.reverserPos += Math.sign(this.reverserTarget - this.reverserPos) * Math.min(Math.abs(this.reverserTarget - this.reverserPos), dt * 0.95);
 
-    // Optional A/THR Speed Hold (only in flight)
-    if (this.autothrottle && !this.anyMainOnGround && this.phase !== 'CRASHED') {
+    // Coupled Airbus ILS Autoland / Autopilot (AP1 + AP2)
+    _euler.setFromQuaternion(this.quaternion, 'YXZ');
+    const apCurPitch = _euler.x;
+    const apCurRoll  = -_euler.z;
+    const apCurYaw   = _euler.y;
+    if (this.autopilot && this.phase !== 'CRASHED' && this.phase !== 'STOPPED') {
+      if (this.anyMainOnGround) {
+        // Autoland Rollout: retard IDLE, align nose to runway centerline!
+        this.input.throttle = 0;
+        const clErr = this.position.x;
+        const tgtYaw = THREE.MathUtils.clamp(clErr * 0.015, -0.18, 0.18);
+        this.input.yaw = THREE.MathUtils.clamp((tgtYaw - apCurYaw) * 2.4, -0.7, 0.7);
+        this.input.pitch = THREE.MathUtils.clamp(-apCurPitch * 2.5, -0.35, 0.1);
+        this.input.roll = 0;
+      } else {
+        // Airborne ILS 3° Glideslope + Localizer + Auto-Flare at 30 ft (9.5 m)!
+        const agl = Math.max(0, this.position.y);
+        const distToAim = Math.max(15, this.position.z + 300);
+        const desiredAlt = distToAim * Math.tan(3.0 * DEG_TO_RAD);
+        const altErr = desiredAlt - agl;
+        let desiredVsiMs = -Math.max(25, this.groundSpeedKt * KT_TO_MS) * Math.tan(3.0 * DEG_TO_RAD) + altErr * 0.22;
+        desiredVsiMs = THREE.MathUtils.clamp(desiredVsiMs, -6.5, 1.5);
+
+        let targetPitchRad = 2.4 * DEG_TO_RAD + (desiredVsiMs - this.velocity.y) * 0.032;
+        if (agl < 10.5 && this.position.z < 120) {
+          // Smooth Airbus Auto-Flare cushion + IDLE retard!
+          const flareT = 1.0 - agl / 10.5;
+          targetPitchRad = THREE.MathUtils.lerp(2.6 * DEG_TO_RAD, 5.2 * DEG_TO_RAD, flareT);
+          if (agl < 6.5) this.input.throttle = Math.max(0, this.input.throttle - dt * 1.4);
+        } else {
+          // Auto-Throttle speed hold (~139 kt)
+          const errKt = this.targetSpeedKt - this.iasKt;
+          const desiredThr = THREE.MathUtils.clamp(0.55 + errKt * 0.025, 0.12, 0.96);
+          this.input.throttle += (desiredThr - this.input.throttle) * Math.min(1, dt * 2.6);
+        }
+        targetPitchRad = THREE.MathUtils.clamp(targetPitchRad, -5 * DEG_TO_RAD, 9 * DEG_TO_RAD);
+        this.input.pitch = THREE.MathUtils.clamp((targetPitchRad - apCurPitch) * 3.8, -0.65, 0.65);
+
+        // Localizer bank guidance into runway centerline
+        const locBankRad = THREE.MathUtils.clamp(-this.position.x * 0.008 - this.velocity.x * 0.035, -18 * DEG_TO_RAD, 18 * DEG_TO_RAD);
+        this.input.roll = THREE.MathUtils.clamp((locBankRad - apCurRoll) * 2.6, -0.6, 0.6);
+        this.input.yaw = THREE.MathUtils.clamp(apCurYaw * -1.4, -0.5, 0.5);
+      }
+    } else if (this.autothrottle && !this.anyMainOnGround && this.phase !== 'CRASHED') {
+      // Optional standalone A/THR Speed Hold (only in flight)
       const errKt = this.targetSpeedKt - this.iasKt;
       const desiredThr = THREE.MathUtils.clamp(0.54 + errKt * 0.025, 0.10, 0.95);
       this.input.throttle += (desiredThr - this.input.throttle) * Math.min(1, dt * 2.5);
     }
 
-    // PW1127G-JM Engine Spool Dynamics
-    const targetN1 = this.reverserPos > 0.45
-      ? 0.21 + 0.56 * this.reverserPos  // Reverse spools up to ~77% N1!
+    // PW1127G-JM Independent Left/Right Engine Spool Dynamics (supports Engine 1 Fail / OEI!)
+    const targetN1Active = this.reverserPos > 0.45
+      ? 0.21 + 0.56 * this.reverserPos
       : 0.21 + 0.75 * this.input.throttle;
-    const spoolRate = targetN1 > this.n1 ? 0.38 : 0.48;
-    this.n1 += (targetN1 - this.n1) * Math.min(1, dt * spoolRate * 3.0);
+    const targetN1L = this.eng1Fail ? 0.07 : targetN1Active;
+    const targetN1R = targetN1Active;
+    const spoolRateL = targetN1L > this.n1L ? 0.38 : 0.48;
+    const spoolRateR = targetN1R > this.n1R ? 0.38 : 0.48;
+    this.n1L += (targetN1L - this.n1L) * Math.min(1, dt * spoolRateL * 3.0);
+    this.n1R += (targetN1R - this.n1R) * Math.min(1, dt * spoolRateR * 3.0);
+    this.n1 = (this.n1L + this.n1R) * 0.5;
     // Spin fan blades continuously (visual angular velocity rad/s)
-    this.fanAngle = (this.fanAngle + dt * (6.0 + this.n1 * 48.0)) % (Math.PI * 2);
+    this.fanAngle = (this.fanAngle + dt * (6.0 + this.n1R * 48.0)) % (Math.PI * 2);
 
     // 2. Compute Body-Frame Airspeed, Alpha (AoA), Beta (Sideslip)
     _invQ.copy(this.quaternion).invert();
@@ -350,14 +478,11 @@ export class FlightPhysics {
     const alphaDeg = alphaRad * RAD_TO_DEG;
 
     // 3. Aerodynamic Forces (Lift, Drag, Sideforce, Ground Effect)
-    // Calibrated so A320neo holds steady 3° glideslope at ~138 kt, FLAPS FULL, pitch +2.5°, ~55% N1,
-    // and arrests sink rate smoothly during +5.5°..+7° flare!
     const flapCL0 = this.flapsPos * 0.86;
     const flapCD0 = this.flapsPos * 0.068;
     const stallDeg = 14.5 + this.flapsPos * 2.5;
 
-    // Lift curve CL(alpha) with realistic smooth stall drop
-    const clSlope = 5.1; // per radian
+    const clSlope = 5.1;
     let CL = 0.15 + flapCL0 + clSlope * alphaRad;
     if (alphaDeg > stallDeg) {
       const over = alphaDeg - stallDeg;
@@ -367,57 +492,55 @@ export class FlightPhysics {
       this.stallWarning = (!this.anyMainOnGround && this.iasKt < (124 - this.flapsPos * 16) && this.position.y > 15);
     }
     CL = THREE.MathUtils.clamp(CL, -0.8, 2.45);
-
-    // Spoilers dump wing lift cleanly!
     CL *= (1.0 - 0.42 * this.spoilersPos);
 
-    // Ground Effect (within half wingspan = 17.9 m -> authentic subtle A320 flare cushion!)
+    // Ground Effect
     const hAGL = Math.max(0, this.position.y);
     const geFactor = Math.exp(-hAGL / 8.5);
     CL *= (1.0 + 0.08 * geFactor);
     const inducedFactor = 1.0 - 0.25 * geFactor;
 
-    // Drag Polar (clean parasitic + flaps + gear + spoilers + induced!)
-    // Calibrated to real A320neo approach L/D (~9.5 in Landing Config FULL -> ~55% N1 on 3° glideslope!)
     const cd0 = 0.019 + flapCD0 * 0.72 + 0.018 * this.gearPos + 0.088 * this.spoilersPos;
     const cdInduced = (CL * CL) / (Math.PI * ASPECT_RATIO * OSWALD_E) * inducedFactor;
     const CD = cd0 + cdInduced;
-
-    // Sideforce from vertical tail fin (weathervane stability)
     const CY = -0.85 * betaRad + 0.22 * this.rudderCmd;
 
     const liftN = qDyn * WING_AREA * CL;
     const dragN = qDyn * WING_AREA * CD;
     const sideN = qDyn * WING_AREA * CY;
 
-    // Convert Lift/Drag from wind-axes approximation into body-axes
     const cosA = Math.cos(alphaRad);
     const sinA = Math.sin(alphaRad);
     const fBodyAero = new THREE.Vector3(
       sideN,
       liftN * cosA + dragN * sinA,
-      dragN * cosA - liftN * sinA   // +Z is aft (drag), -Z is forward
+      dragN * cosA - liftN * sinA
     );
 
-    // 4. Engine Thrust (Forward or Reverse!)
-    let thrustN = 0;
-    if (this.reverserPos > 0.35) {
-      // Reverse thrust pushes aft (+Z in body frame!)
-      const revNorm = Math.max(0, (this.n1 - 0.21) / 0.75);
-      thrustN = -MAX_THRUST_N * 0.48 * revNorm * this.reverserPos;
-    } else {
-      const fwdNorm = Math.max(0, (this.n1 - 0.20) / 0.76);
-      // Slight airspeed lapse of high-bypass GTF
+    // 4. Independent Engine 1 (Left) & Engine 2 (Right) Thrust + Asymmetric Yaw!
+    const singleMaxN = MAX_THRUST_N * 0.5;
+    const computeEngThrust = (n1Val, isFailed) => {
+      if (isFailed) return -1800; // Windmilling drag on dead engine!
+      if (this.reverserPos > 0.35) {
+        const revNorm = Math.max(0, (n1Val - 0.21) / 0.75);
+        return -singleMaxN * 0.48 * revNorm * this.reverserPos;
+      }
+      const fwdNorm = Math.max(0, (n1Val - 0.20) / 0.76);
       const speedLapse = 1.0 - 0.18 * Math.min(1.0, airspeed / 140);
-      thrustN = MAX_THRUST_N * (0.03 + 0.97 * Math.pow(fwdNorm, 1.35)) * speedLapse;
-    }
+      return singleMaxN * (0.03 + 0.97 * Math.pow(fwdNorm, 1.35)) * speedLapse;
+    };
+    const thrustL = computeEngThrust(this.n1L, this.eng1Fail);
+    const thrustR = computeEngThrust(this.n1R, false);
+    const thrustN = thrustL + thrustR;
+    // Engine nacelle lever arm is ~5.75 m from centerline; thrustR > thrustL yaws nose LEFT (+Y)!
+    const asymYawTorque = (thrustR - thrustL) * 5.75 * 0.32;
+
     const fBodyTotal = fBodyAero.clone();
     fBodyTotal.z -= thrustN; // -Z is forward!
 
     // 5. Flight Control Surfaces & Airbus Normal Law Fly-By-Wire Assist!
-    _euler.setFromQuaternion(this.quaternion, 'YXZ');
-    const curPitch = _euler.x;
-    const curRoll  = -_euler.z; // positive = right wing down!
+    const curPitch = apCurPitch;
+    const curRoll  = apCurRoll;
 
     let pitchTorque = 0;
     let rollTorque  = 0;
@@ -480,10 +603,10 @@ export class FlightPhysics {
     const clAil   =  0.26 * this.aileronCmd;
     rollTorque    = -(qDyn * WING_AREA * WING_SPAN * (clBeta + clAil)) - 4.5 * this.angularVel.z * I_ZZ * (0.5 + 0.5 * ctrlQ);
 
-    // Yawing moment (TRUE weathervane stability: wind from right beta>0 -> nose yaws RIGHT -> -Y torque!)
+    // Yawing moment (TRUE weathervane stability + rudder + asymmetric engine thrust!)
     const cnBeta  = -0.26 * betaRad;
     const cnRud   = -0.20 * this.rudderCmd; // +rudder right = -Y yaw!
-    yawTorque     = qDyn * WING_AREA * WING_SPAN * (cnBeta + cnRud) - 3.2 * this.angularVel.y * I_YY * (0.4 + 0.6 * ctrlQ);
+    yawTorque     = qDyn * WING_AREA * WING_SPAN * (cnBeta + cnRud) - 3.2 * this.angularVel.y * I_YY * (0.4 + 0.6 * ctrlQ) + asymYawTorque;
 
     // Subtle atmospheric turbulence torque bumps in flight
     if (!this.anyMainOnGround && this.turbulence > 0.05 && airspeed > 25) {
@@ -504,12 +627,17 @@ export class FlightPhysics {
 
     // Effective braking factor (manual brakes + Autobrake when on ground!)
     let brakeCmd = this.input.brakes;
-    if (this.anyMainOnGround && this.autobrake > 0 && this.input.throttle < 0.25 && this.groundSpeedKt > 8 && this.phase !== 'TAKEOFF') {
+    if (this.anyMainOnGround && this.autobrake > 0 && this.input.throttle < 0.25 && this.groundSpeedKt > 8 && this.phase !== 'TAKEOFF' && this.phase !== 'GO_AROUND') {
       const abTable = [0.0, 0.30, 0.58, 0.92];
       brakeCmd = Math.max(brakeCmd, abTable[this.autobrake]);
     }
-    // Check if on Heathrow RWY 27R pavement vs off-runway grass (higher rolling drag off runway!)
-    const onRunwayPavement = (this.position.z <= 80 && this.position.z >= -3960 && Math.abs(this.position.x) <= 27);
+    // Check if on active runway pavement vs off-runway grass
+    const halfW = this.runwayWidthM * 0.5 + 2.5;
+    const onRunwayPavement = (this.position.z <= 80 && this.position.z >= -(this.runwayLenM + 55) && Math.abs(this.position.x) <= halfW);
+
+    // Surface condition friction multiplier (dry / wet / icy)
+    const surfBrake = this.surfaceCondition === 'icy' ? 0.14 : (this.surfaceCondition === 'wet' ? 0.28 : 0.48);
+    const surfLat   = this.surfaceCondition === 'icy' ? 0.28 : (this.surfaceCondition === 'wet' ? 0.48 : 0.72);
 
     for (const key of ['nose', 'mainL', 'mainR']) {
       const gs = this.gearState[key];
@@ -518,9 +646,8 @@ export class FlightPhysics {
       const worldOffset = localPt.clone().applyQuaternion(this.quaternion);
       const worldPt = this.position.clone().add(worldOffset);
 
-      // Only generate normal gear suspension if gear is mostly locked down (>0.85)
       if (gearEffectiveLen > 0.85 && worldPt.y < 0.0) {
-        const pen = -worldPt.y; // meters of tire + oleo compression
+        const pen = -worldPt.y;
         const leverLocal = localPt.clone().sub(COG_LOCAL);
         const leverWorld = leverLocal.applyQuaternion(this.quaternion);
         const omegaWorld = this.angularVel.clone().applyQuaternion(this.quaternion);
@@ -533,12 +660,10 @@ export class FlightPhysics {
           gs.impactFpm = Math.max(0, -ptVel.y * M_TO_FT * 60);
           maxImpactThisStep = Math.max(maxImpactThisStep, gs.impactFpm);
 
-          // Trigger tire smoke puff & touchdown audio callback on EVERY touchdown & bounce!
           if (this.onTouchdownEvent && Math.abs(ptVel.y) > 0.15) {
             this.onTouchdownEvent(key, worldPt.clone(), gs.impactFpm);
           }
 
-          // Record first Main Gear Touchdown OR subsequent Bounce touchdowns!
           if (!isNose && (this.phase === 'APPROACH' || this.phase === 'FLARE' || this.phase === 'ROLLOUT')) {
             if (!this.touchdownData && (this.phase === 'APPROACH' || this.phase === 'FLARE')) {
               this._recordTouchdown(gs.impactFpm);
@@ -551,25 +676,18 @@ export class FlightPhysics {
           }
         }
 
-        // Authentic Airbus A320 Oleo-Pneumatic Nitrogen Spring + Asymmetric Rebound Physics!
-        //   - Smooth landings (< 240 fpm): critically damped metering pin -> zero bounce ("butter!")
-        //   - Hard landings (> 280 fpm): progressive nitrogen bump-stop + low rebound damping + elastic
-        //     tire recoil launch the aircraft realistically back into the air!
         const impactRef = Math.max(gs.impactFpm || 0, -ptVel.y * M_TO_FT * 60);
         const bounceFactor = THREE.MathUtils.clamp((impactRef - 270) / 420, 0, 1);
 
         const kBase = isNose ? 480000 : 1950000;
         const strokeRatio = Math.min(2.4, pen / 0.34);
-        // Progressive pressurized N2 gas spring stiffens sharply near full oleo compression!
         const fSpring = kBase * pen * (1.0 + 2.8 * strokeRatio * strokeRatio);
 
-        // Asymmetric hydraulic damping: softer on hard impact compression & low on rebound -> genuine bounce!
         const cBase = isNose ? 135000 : 465000;
         const cComp = cBase * (1.0 - 0.66 * bounceFactor);
         const cReb  = cBase * (0.88 - 0.78 * bounceFactor);
         const cEff  = ptVel.y < 0 ? cComp : cReb;
 
-        // Elastic tire + nitrogen strut recoil when rebounding from a hard impact (> 310 fpm)!
         const reboundBoost = (ptVel.y >= -0.05 && bounceFactor > 0.10)
           ? (isNose ? 135000 : 520000) * bounceFactor * Math.min(1.5, pen / 0.22)
           : 0;
@@ -578,35 +696,28 @@ export class FlightPhysics {
 
         gs.onGround = true;
         gs.loadN = fNormal;
-        // Oleo visual compression normalized 0..1 (max stroke ~0.34m)
         gs.compression = THREE.MathUtils.clamp(pen / 0.34, 0, 1.0);
         if (!isNose) mainGroundCount++;
         totalGearForceY += fNormal;
 
-        // Tire friction & rolling / steering forces in horizontal plane
-        // Compute tire forward & lateral unit vectors on ground
         const fwdWorld = new THREE.Vector3(0, 0, -1).applyQuaternion(this.quaternion);
         fwdWorld.y = 0;
         if (fwdWorld.lengthSq() > 1e-4) fwdWorld.normalize(); else fwdWorld.set(0, 0, -1);
         if (isNose && Math.abs(this.noseSteer) > 1e-3) {
-          // Rotate nose wheel heading by steering angle (up to 42 deg!)
           const steerRad = -this.noseSteer * 42 * DEG_TO_RAD;
           fwdWorld.applyAxisAngle(new THREE.Vector3(0, 1, 0), steerRad);
         }
-        const rightWorld = new THREE.Vector3(-fwdWorld.z, 0, fwdWorld.x); // 90 deg right
+        const rightWorld = new THREE.Vector3(-fwdWorld.z, 0, fwdWorld.x);
 
         const vLong = ptVel.x * fwdWorld.x + ptVel.z * fwdWorld.z;
         const vSide = ptVel.x * rightWorld.x + ptVel.z * rightWorld.z;
 
-        // Rolling resistance + Main Gear Braking (nose wheel has no brakes!)
         const muRoll = onRunwayPavement ? 0.018 : 0.12;
-        const muBrake = isNose ? 0.0 : (onRunwayPavement ? 0.48 : 0.25) * brakeCmd;
+        const muBrake = isNose ? 0.0 : (onRunwayPavement ? surfBrake : 0.22) * brakeCmd;
         const fLongMag = fNormal * (muRoll + muBrake);
-        // Smooth tanh prevents jitter at 0 speed!
         const fLong = -Math.tanh(vLong * 1.4) * fLongMag;
 
-        // Strong lateral tire cornering grip (with smooth slip saturation for crosswind touchdown!)
-        const muLat = onRunwayPavement ? 0.72 : 0.35;
+        const muLat = onRunwayPavement ? surfLat : 0.35;
         const fLat = -Math.tanh(vSide * 0.55) * fNormal * muLat;
 
         const gearForceWorld = new THREE.Vector3(
@@ -721,22 +832,25 @@ export class FlightPhysics {
     if (this.phase === 'TAKEOFF' && !this.onGround && this.position.y > 12) {
       this.hasTakenOff = true;
       this.phase = 'APPROACH';
+    } else if (this.phase === 'GO_AROUND') {
+      if (!this.onGround && this.position.y > 140 && this.position.z < -200) {
+        // Go-Around successfully stabilized in climb — keep phase as GO_AROUND
+      }
     } else if (this.phase === 'APPROACH' && this.position.y < 18 && !this.onGround) {
       this.phase = 'FLARE';
     } else if ((this.phase === 'APPROACH' || this.phase === 'FLARE') && this.anyMainOnGround) {
       this.phase = 'ROLLOUT';
     } else if (this.phase === 'ROLLOUT') {
-      // Flag Heathrow RWY 27R overrun (past z = -3925 m while moving fast), still let player stop!
-      if (this.position.z < -3925 && this.groundSpeedKt > 25 && !this.runwayOverrun) {
+      // Flag dynamic runway overrun (past -runwayLenM - 25 m while moving fast), still let player stop!
+      if (this.position.z < -(this.runwayLenM + 25) && this.groundSpeedKt > 25 && !this.runwayOverrun) {
         this.runwayOverrun = true;
-        this.crashedReason = 'Wypadnięcie za koniec pasa 27R (EGLL Runway Overrun)!';
+        this.crashedReason = `Wypadnięcie za koniec pasa ${this.runwayLabel} (${this.airportIcao} Runway Overrun)!`;
       }
-      // Show final scorecard ONLY once the pilot has brought the aircraft to a full stop on ground!
       if (this.groundSpeedKt < 3.5 && (this.onGround || this.bellyLanding)) {
         this.phase = 'STOPPED';
       } else if (!this.onGround && this.position.y > 18 && this.input.throttle > 0.75) {
-        // Go-Around / Touch-and-Go!
-        this.phase = 'APPROACH';
+        this.phase = 'GO_AROUND';
+        this.goAroundTriggered = true;
         this.touchdownData = null;
         this.bounceCount = 0;
         this.maxImpactFpm = 0;
@@ -745,10 +859,29 @@ export class FlightPhysics {
       }
     }
 
-    // Keep THS visual pitch trim within realistic mechanical limits (-13.5°..+4°)
+    // Record compact flight trace for Scorecard Glideslope Chart & Touchdown Map (~3.3 Hz)
+    this._traceAccum += dt;
+    if (this._traceAccum >= 0.30) {
+      this._traceAccum = 0;
+      this._recordTraceSample();
+    }
+
     if (this.anyMainOnGround) {
       this.trimPitch *= Math.max(0, 1 - dt * 2.0);
     }
+  }
+
+  _recordTraceSample() {
+    if (!this.flightTrace) this.flightTrace = [];
+    if (this.flightTrace.length > 600) this.flightTrace.shift();
+    this.flightTrace.push({
+      t: Number(this.simTime.toFixed(1)),
+      z: Math.round(this.position.z),
+      x: Number(this.position.x.toFixed(1)),
+      y: Number(Math.max(0, this.position.y).toFixed(1)),
+      vsi: Math.round(this.vsiFpm),
+      ias: Math.round(this.iasKt),
+    });
   }
 
   _updateWorstImpact(impactFpm) {
@@ -765,17 +898,22 @@ export class FlightPhysics {
 
   _recordTouchdown(impactFpm) {
     _euler.setFromQuaternion(this.quaternion, 'YXZ');
-    const distPastThreshold = -this.position.z; // aiming point is at 300 m!
+    const distPastThreshold = -this.position.z;
     const centerlineOffsetM = Math.abs(this.position.x);
     const pitchDeg = _euler.x * RAD_TO_DEG;
     const rollDeg  = Math.abs(-_euler.z * RAD_TO_DEG);
-    const onRunway = (distPastThreshold >= -15 && distPastThreshold <= 3902 && centerlineOffsetM <= 25.0);
+    const onRunway = (
+      distPastThreshold >= -15 &&
+      distPastThreshold <= this.runwayLenM &&
+      centerlineOffsetM <= this.runwayWidthM * 0.5 + 1.5
+    );
 
     this.maxImpactFpm = Math.max(this.maxImpactFpm, impactFpm);
     this.touchdownData = {
       fpm: Math.round(this.maxImpactFpm),
       distPastThresholdM: Math.round(distPastThreshold),
       centerlineOffsetM: Number(centerlineOffsetM.toFixed(1)),
+      signedOffsetM: Number(this.position.x.toFixed(1)),
       pitchDeg: Number(pitchDeg.toFixed(1)),
       rollDeg: Number(rollDeg.toFixed(1)),
       speedKt: Math.round(this.groundSpeedKt),
@@ -783,7 +921,6 @@ export class FlightPhysics {
       gImpact: Number(Math.max(1.05, 1.0 + this.maxImpactFpm / 400).toFixed(2)),
     };
 
-    // Flag structural / off-runway faults WITHOUT interrupting gameplay — final grade evaluates on STOP!
     if (this.maxImpactFpm > 720) {
       this.gearCollapsed = true;
       this.crashedReason = `Bardzo twarde przyziemienie (-${Math.round(this.maxImpactFpm)} ft/min — przekroczono limit konstrukcyjny podwozia!)`;
@@ -797,7 +934,6 @@ export class FlightPhysics {
     const td = this.touchdownData;
     const bounceNote = this.bounceCount > 0 ? ` · Odbicia od pasa (Bounce): ${this.bounceCount}×` : '';
 
-    // Evaluate fatal / Grade F outcomes ONLY after pilot stops the aircraft!
     if (this.bellyLanding || this.runwayOverrun || this.gearCollapsed || !td.onRunway) {
       const fReason = (this.crashedReason || 'Przekroczono limity bezpiecznego lądowania.') + bounceNote;
       return {
@@ -808,26 +944,27 @@ export class FlightPhysics {
         reason: fReason,
         ...td,
         stopDistM: Math.round(-this.position.z),
+        runwayLenM: this.runwayLenM,
+        runwayWidthM: this.runwayWidthM,
         tailstrike: this.tailstrike,
         bounceCount: this.bounceCount,
+        airportIcao: this.airportIcao,
+        runwayLabel: this.runwayLabel,
+        surfaceCondition: this.surfaceCondition,
+        eng1Fail: this.eng1Fail,
       };
     }
 
-    // Score breakdown (100 pts max):
-    // 1. Vertical Speed (45 pts): ideal <= 120 fpm ("BUTTER!")
     const fpmPts = td.fpm <= 120 ? 45
       : td.fpm <= 220 ? 45 - (td.fpm - 120) * 0.12
       : td.fpm <= 400 ? 33 - (td.fpm - 220) * 0.11
       : Math.max(0, 13 - (td.fpm - 400) * 0.045);
 
-    // 2. Touchdown Zone Accuracy (25 pts): aiming point = 300 m, TDZ = 150..600 m
     const tdzErr = Math.abs(td.distPastThresholdM - 300);
     const tdzPts = tdzErr <= 80 ? 25 : Math.max(0, 25 - (tdzErr - 80) * 0.045);
 
-    // 3. Centerline Accuracy (20 pts): ideal < 2 m
     const clPts = td.centerlineOffsetM <= 2.0 ? 20 : Math.max(0, 20 - (td.centerlineOffsetM - 2.0) * 1.1);
 
-    // 4. Attitude, Wings Level & Bounce Penalty (10 pts base, -8 per bounce!)
     let attPts = 10;
     if (td.pitchDeg < 1.5) attPts -= 5;
     if (this.tailstrike)   attPts -= 8;
@@ -854,8 +991,14 @@ export class FlightPhysics {
       reason: notes.length ? notes.join(' · ') : null,
       ...td,
       stopDistM: Math.round(-this.position.z),
+      runwayLenM: this.runwayLenM,
+      runwayWidthM: this.runwayWidthM,
       tailstrike: this.tailstrike,
       bounceCount: this.bounceCount,
+      airportIcao: this.airportIcao,
+      runwayLabel: this.runwayLabel,
+      surfaceCondition: this.surfaceCondition,
+      eng1Fail: this.eng1Fail,
     };
   }
 
@@ -871,27 +1014,32 @@ export class FlightPhysics {
     _euler.setFromQuaternion(this.quaternion, 'YXZ');
     this.pitchDeg = _euler.x * RAD_TO_DEG;
     this.rollDeg  = -_euler.z * RAD_TO_DEG;
-    // Heading: yaw=0 -> 270°, yaw left (+Y) decreases heading!
-    this.headingDeg = ((270 - _euler.y * RAD_TO_DEG) % 360 + 360) % 360;
+    this.headingDeg = ((this.headingBaseDeg - _euler.y * RAD_TO_DEG) % 360 + 360) % 360;
 
-    // Angle of attack
     _invQ.copy(this.quaternion).invert();
     const vb = airVel.clone().applyQuaternion(_invQ);
     this.aoaDeg = this.iasKt > 15 ? Math.atan2(-vb.y, Math.max(2, -vb.z)) * RAD_TO_DEG : this.pitchDeg;
 
-    // Overspeed warning
     const vfe = FLAP_DETENTS[this.flapsDetent].vfeKt;
     this.overspeedWarning = this.iasKt > Math.min(340, vfe + 10);
 
     // ILS Localizer & Glideslope Deviations (Aiming Point = (0, 0, -300))
     this.distToThresholdM = this.position.z;
     const distToAim = Math.max(10, this.position.z - (-300));
-    // Localizer full-scale = ±2.5° lateral angular deviation
     const locAngleDeg = Math.atan2(this.position.x, distToAim + 2900) * RAD_TO_DEG;
-    this.locDev = THREE.MathUtils.clamp(-locAngleDeg / 1.25, -2.2, 2.2); // + = runway is to the right
+    this.locDev = THREE.MathUtils.clamp(-locAngleDeg / 1.25, -2.2, 2.2);
 
-    // Glideslope full-scale = ±0.7° around 3.0° glide path
     const actualAngleDeg = Math.atan2(this.position.y, distToAim) * RAD_TO_DEG;
-    this.gsDev = THREE.MathUtils.clamp((3.0 - actualAngleDeg) / 0.38, -2.2, 2.2); // + = glideslope is ABOVE you (you are too low)
+    this.gsDev = THREE.MathUtils.clamp((3.0 - actualAngleDeg) / 0.38, -2.2, 2.2);
+
+    // Detect unstable approach below 500 ft (triggers optional Go-Around suggestion!)
+    const aglFt = this.aglM * M_TO_FT;
+    this.unstableApproach = (
+      !this.onGround &&
+      this.phase !== 'GO_AROUND' &&
+      this.phase !== 'TAKEOFF' &&
+      aglFt < 500 && aglFt > 45 &&
+      (this.vsiFpm < -1250 || Math.abs(this.locDev) > 1.35 || this.iasKt > 175 || this.gearPos < 0.8)
+    );
   }
 }

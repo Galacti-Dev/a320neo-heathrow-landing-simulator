@@ -111,6 +111,10 @@
         <button id="btn-mode-toggle" class="pill-btn" title="Przełącz tryb Desktop / Mobilny">🖥 PC</button>
         <button id="btn-graphics" class="pill-btn" title="Ustawienia grafiki i limitu FPS">⚙ Grafika</button>
         <button id="btn-replay" class="pill-btn" title="Powtórka podejścia i lądowania [L]">🎬 Powtórka</button>
+        <button id="btn-logbook" class="pill-btn" title="Dziennik pilota i rekordy">📒 Logbook</button>
+        <button id="btn-failures" class="pill-btn" title="Usterki i stan pasa">⚠ Usterki</button>
+        <button id="btn-ap" class="pill-btn" title="Autopilot ILS Autoland (AP1+AP2)">AP: OFF</button>
+        <button id="btn-ga" class="pill-btn warn-ga" title="Odejście na drugi krąg (TO/GA)">G/A</button>
         <button id="btn-fbw" class="pill-btn active" title="Airbus Normal Law Fly-By-Wire">FBW: ON</button>
         <button id="btn-athr" class="pill-btn" title="Auto-Throttle (utrzymanie prędkości podejścia)">A/THR: OFF</button>
         <button id="btn-sound" class="pill-btn active" title="Dźwięk silników i komunikaty GPWS">🔊 Audio</button>
@@ -246,6 +250,7 @@
         </div>
         <div class="mc-rudder-row">
           <button id="tc-rud-l" class="tc-btn rud" type="button">◀ RUD</button>
+          <button id="tc-gyro" class="tc-btn gyro" type="button" title="Sterowanie przechyłem telefonu">🧭 ŻYRO</button>
           <button id="tc-rud-r" class="tc-btn rud" type="button">RUD ▶</button>
         </div>
       </div>
@@ -439,6 +444,11 @@
         <h2 id="score-rating">BUTTER! PERFEKCYJNE LĄDOWANIE</h2>
         <div class="score-points"><span id="score-num">96</span> / 100 pkt</div>
         <p id="score-reason" class="score-reason hidden"></p>
+        <div id="score-badges" class="score-badges hidden"></div>
+        <div class="score-charts">
+          <canvas id="gs-chart-canvas" width="258" height="106"></canvas>
+          <canvas id="td-map-canvas" width="258" height="106"></canvas>
+        </div>
         <div class="score-stats">
           <div class="stat"><span>Prędkość opadania</span><b id="st-fpm">-112 fpm</b></div>
           <div class="stat"><span>Przeciążenie przyziemienia</span><b id="st-g">1.15 G</b></div>
@@ -454,6 +464,62 @@
           <button id="btn-score-close" class="pill-btn" type="button">Podziwiaj samolot</button>
         </div>
       </div>
+    </div>
+
+    <!-- Failures & Runway Surface Modal -->
+    <aside id="failures-modal" class="modal hidden" role="dialog" aria-label="Usterki i stan pasa">
+      <div class="modal-card gfx-card" style="width:min(480px,94vw)">
+        <div class="modal-head">
+          <h2>⚠ Usterki i Stan Pasa</h2>
+          <button id="btn-close-failures" class="icon-close" type="button">✕</button>
+        </div>
+        <div class="gfx-field" style="margin-bottom:10px">
+          <div class="gfx-field-top"><label for="fail-surface">Nawierzchnia pasa</label></div>
+          <select id="fail-surface">
+            <option value="dry">Suchy asfalt (Pełna przyczepność)</option>
+            <option value="wet">Mokry pas (Śliski + odbicia świateł!)</option>
+            <option value="icy">Oblodzony pas (Bardzo długa droga hamowania)</option>
+          </select>
+        </div>
+        <div class="gfx-toggles">
+          <label class="gfx-toggle"><input id="fail-eng1" type="checkbox" /><span>🔥 Awaria silnika 1 (OEI)</span></label>
+          <label class="gfx-toggle"><input id="fail-norev" type="checkbox" /><span>Brak odwracaczy (No REV)</span></label>
+          <label class="gfx-toggle"><input id="fail-flaps" type="checkbox" /><span>Zablokowane klapy</span></label>
+          <label class="gfx-toggle"><input id="fail-shear" type="checkbox" /><span>💨 Wiatr uskokowy (Windshear)</span></label>
+        </div>
+        <div class="gfx-footer">
+          <button id="btn-fail-clear" class="pill-btn" type="button">Usuń wszystkie usterki</button>
+          <button id="btn-fail-done" class="pill-btn accent" type="button">Zamknij</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Pilot Logbook & Achievements Modal -->
+    <aside id="logbook-modal" class="modal hidden" role="dialog" aria-label="Dziennik pilota">
+      <div class="modal-card logbook-card">
+        <div class="modal-head">
+          <h2>📒 Dziennik Pilota &amp; Odznaki</h2>
+          <button id="btn-close-logbook" class="icon-close" type="button">✕</button>
+        </div>
+        <div id="logbook-summary" class="lb-summary"></div>
+        <div class="lb-section-title">ODZNAKI</div>
+        <div id="logbook-badges" class="lb-badges"></div>
+        <div class="lb-section-title">REKORDY SCENARIUSZY</div>
+        <div id="logbook-table" class="lb-table"></div>
+        <div class="gfx-footer" style="margin-top:12px">
+          <button id="btn-logbook-reset" class="pill-btn" type="button">Wyczyść dziennik</button>
+          <button id="btn-logbook-done" class="pill-btn accent" type="button">Zamknij</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Compact Broadcast Mini-HUD Overlay during Replay (optional toggle!) -->
+    <div id="replay-hud-overlay" class="hidden" aria-live="off">
+      <div class="rh-item"><span class="k">AGL</span><b id="rh-agl">0 ft</b></div>
+      <div class="rh-item"><span class="k">GS</span><b id="rh-gs">0 kt</b></div>
+      <div class="rh-item"><span class="k">VSI</span><b id="rh-vsi">0 fpm</b></div>
+      <div class="rh-item"><span class="k">FLAP</span><b id="rh-flap">3</b></div>
+      <div class="rh-item td hidden" id="rh-td-wrap"><span class="k">TD</span><b id="rh-td">-120 fpm</b></div>
     </div>
 
     <!-- Instant Flight Replay Transport & Multi-Camera Bar -->
@@ -472,7 +538,7 @@
           <button id="rp-back" class="rp-btn" type="button" title="Cofnij 5 s">−5s</button>
           <button id="rp-play" class="rp-btn active" type="button" title="Odtwórz / Pauza [Spacja]">⏸ Pauza</button>
           <button id="rp-fwd" class="rp-btn" type="button" title="Naprzód 5 s">+5s</button>
-          <button id="rp-td" class="rp-btn td hidden" type="button" title="Skocz 6 s przed przyziemienie">🎯 Przyziemienie</button>
+          <button id="rp-td" class="rp-btn td hidden" type="button" title="Skocz 6 s przed przyziemienie">🎯 TD</button>
         </div>
         <div class="rp-speeds" id="rp-speeds" role="group" aria-label="Prędkość odtwarzania">
           <button class="rp-btn" data-speed="0.25" type="button">0.25×</button>
@@ -482,8 +548,11 @@
           <button class="rp-btn" data-speed="4" type="button">4×</button>
         </div>
         <div class="rp-right">
+          <button id="rp-director" class="rp-btn" type="button" title="Automatyczna reżyseria kamer">🎥 Auto</button>
+          <button id="rp-hud-tog" class="rp-btn active" type="button" title="Pokaż / ukryj mini-HUD">HUD</button>
+          <button id="rp-record" class="rp-btn rec" type="button" title="Nagraj klip WebM">⏺ WebM</button>
           <button id="rp-loop" class="rp-btn active" type="button" title="Zapętlaj powtórkę">🔁</button>
-          <button id="rp-exit" class="rp-btn exit" type="button">✕ Zakończ</button>
+          <button id="rp-exit" class="rp-btn exit" type="button">✕</button>
         </div>
       </div>
       <div class="rp-cams" id="rp-cams" role="group" aria-label="Kamery powtórki"></div>

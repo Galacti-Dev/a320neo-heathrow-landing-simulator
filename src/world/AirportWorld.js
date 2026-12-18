@@ -48,6 +48,16 @@ export class AirportWorld {
     this.swellsGroup = null;
     this.iblEnabled = true;
     this.currentWeatherKey = 'sunset';
+    this.currentAirportId = 'egll';
+    this.currentSurface = 'dry';
+    this.activeRunwayMesh = null;
+    this.activeRunwayMat = null;
+    this.activeShoulderMesh = null;
+    this.rwy27LGroup = new THREE.Group();
+    this.reservoirsGroup = new THREE.Group();
+    this.airportGroups = {};
+    this.endBarMesh = null;
+    this.runwayTexturesCache = new Map();
 
     this._setupSkyAndLights();
     this._buildTerrainAndRunways();
@@ -55,6 +65,7 @@ export class AirportWorld {
     this._buildParkedAirliners();
     this._buildWestLondonSurroundings();
     this._buildRunwayLighting();
+    this._buildExtraAirportEnvironments();
     this._buildClouds();
     this._initSmokePool();
   }
@@ -435,9 +446,11 @@ export class AirportWorld {
       return m;
     };
 
-    // 2. ACTIVE NORTHERN RUNWAY 27R / 09L (3,902 m × 50 m, z = 0 .. -3902 m, EXACT Y = 0.000 m!)
-    const rwy27RMat = new THREE.MeshStandardMaterial({
-      map: this._createRunwayTexture('27', 'R', '09', 'L', EGLL_RWY_LEN),
+    // 2. ACTIVE RUNWAY (default EGLL 27R/09L, dynamically scaled/retextured for EPWA/EPGD/LOWI/LPMA!)
+    const initRwyTex = this._createRunwayTexture('27', 'R', '09', 'L', EGLL_RWY_LEN);
+    this.runwayTexturesCache.set('egll', initRwyTex);
+    this.activeRunwayMat = new THREE.MeshStandardMaterial({
+      map: initRwyTex,
       roughnessMap: rghTex,
       roughness: 0.78,
       metalness: 0.06,
@@ -446,13 +459,13 @@ export class AirportWorld {
       polygonOffsetFactor: -3,
       polygonOffsetUnits: -3,
     });
-    addFlat(EGLL_RWY_WIDTH, EGLL_RWY_LEN, 0, -EGLL_RWY_LEN / 2, 0.0, rwy27RMat, 0, true, 7);
+    this.activeRunwayMesh = addFlat(EGLL_RWY_WIDTH, EGLL_RWY_LEN, 0, -EGLL_RWY_LEN / 2, 0.0, this.activeRunwayMat, 0, true, 7);
     // Shoulders (7.5 m each side) & Blast Pads
-    addFlat(66, EGLL_RWY_LEN + 140, 0, -EGLL_RWY_LEN / 2, -0.16, shoulderMat, 0, true, 2);
+    this.activeShoulderMesh = addFlat(66, EGLL_RWY_LEN + 140, 0, -EGLL_RWY_LEN / 2, -0.16, shoulderMat, 0, true, 2);
 
-    // 3. PARALLEL SOUTHERN RUNWAY 27L / 09R (3,660 m × 50 m at EXACT Heathrow separation X = -1,415 m!)
+    // 3. PARALLEL SOUTHERN RUNWAY 27L / 09R (EGLL only — hidden at single-runway airports!)
     const len27L = 3660;
-    const zStart27L = -240; // Real Heathrow 27L threshold is staggered ~240 m west of 27R!
+    const zStart27L = -240;
     const zMid27L = zStart27L - len27L / 2;
     const rwy27LMat = new THREE.MeshStandardMaterial({
       map: this._createRunwayTexture('27', 'L', '09', 'R', len27L),
@@ -463,48 +476,92 @@ export class AirportWorld {
       polygonOffsetFactor: -2,
       polygonOffsetUnits: -2,
     });
-    addFlat(50, len27L, -1415, zMid27L, -0.01, rwy27LMat, 0, false, 6);
-    addFlat(66, len27L + 130, -1415, zMid27L, -0.16, shoulderMat, 0, false, 2);
+    const r27l = new THREE.Mesh(new THREE.PlaneGeometry(50, len27L), rwy27LMat);
+    r27l.rotation.x = -Math.PI / 2;
+    r27l.position.set(-1415, -0.01, zMid27L);
+    r27l.renderOrder = 6;
+    const r27lSh = new THREE.Mesh(new THREE.PlaneGeometry(66, len27L + 130), shoulderMat);
+    r27lSh.rotation.x = -Math.PI / 2;
+    r27lSh.position.set(-1415, -0.16, zMid27L);
+    r27lSh.renderOrder = 2;
+    this.rwy27LGroup.add(r27l, r27lSh);
+    this.scene.add(this.rwy27LGroup);
 
-    // 4. Heathrow Taxiway Network!
-    // Parallel Northern Taxiways: Alpha (X = -155 m south of 27R) & Bravo (X = -245 m) + Northern Perimeter (X = +145 m)
+    // 4. Taxiway Network!
     for (const tx of [-155, -245, +145, -1255, -1570]) {
       addFlat(25, 3860, tx, -1950, -0.06, twyMat, 0, false, 4);
       addFlat(0.55, 3840, tx, -1950, -0.025, yelMat, 0, false, 5);
     }
 
-    // Standard 90° Connectors + Iconic 30° High-Speed Rapid Exit Taxiways (RETs) off RWY 27R toward Central Terminals!
     for (const cz of [-40, -520, -1100, -2950, -3450, -3865]) {
       addFlat(290, 24, -125, cz, -0.09, twyCrossMat, 0, true, 3);
     }
-    // 30° High-Speed RETs (angled west toward -Z for landing aircraft vacating 27R to the south/left!)
     for (const rz of [-1580, -2050, -2480]) {
       addFlat(210, 24, -85, rz, -0.075, twyMat, THREE.MathUtils.degToRad(32), true, 4);
       addFlat(205, 0.55, -85, rz, -0.028, yelMat, THREE.MathUtils.degToRad(32), false, 5);
     }
-    // North perimeter connectors
     for (const cz of [-40, -1200, -2400, -3865]) {
       addFlat(145, 22, +78, cz, -0.09, twyCrossMat, 0, true, 3);
     }
-    // North-South Crossfield Taxiways (connecting 27R <-> Central Terminal Area <-> 27L!)
     for (const cz of [-250, -1020, -2380, -3780]) {
       addFlat(1420, 28, -710, cz, -0.12, twyCrossMat, 0, false, 3);
       addFlat(1400, 0.6, -710, cz, -0.032, yelMat, 0, false, 5);
     }
 
-    // 5. Massive Concrete Aprons (Central Terminal Area T2/T3, Terminal 5 West Apron, Terminal 4 South Apron, East BA Maintenance)
-    addFlat(920, 1420, -700, -1720, -0.24, apronMat, 0, false, 1); // Central Terminal Area (T2 + T3 + ATC Tower)
-    addFlat(940, 1320, -710, -3150, -0.24, apronMat, 0, false, 1); // Terminal 5 (T5A/B/C) Ramp
-    addFlat(480, 920, -1820, -1420, -0.24, apronMat, 0, false, 1); // Terminal 4 Ramp (South of 27L)
-    addFlat(360, 620, -490, -520,   -0.24, apronMat, 0, false, 1); // East Maintenance Base (BA Hangars)
-    addFlat(210, 880, +270, -1750,  -0.24, apronMat, 0, false, 1); // North Side Apron / Bath Rd Ramp
+    // 5. Massive Concrete Aprons
+    addFlat(920, 1420, -700, -1720, -0.24, apronMat, 0, false, 1);
+    addFlat(940, 1320, -710, -3150, -0.24, apronMat, 0, false, 1);
+    addFlat(480, 920, -1820, -1420, -0.24, apronMat, 0, false, 1);
+    addFlat(360, 620, -490, -520,   -0.24, apronMat, 0, false, 1);
+    addFlat(210, 880, +270, -1750,  -0.24, apronMat, 0, false, 1);
+  }
+
+  _createTerminalFacadeTexture() {
+    // Crisp modern airport curtain-wall glass facade with mullions + subtle warm interior lights
+    const cv = document.createElement('canvas');
+    cv.width = 256; cv.height = 128;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#152e45';
+    ctx.fillRect(0, 0, 256, 128);
+    // Warm lit window panes
+    for (let y = 0; y < 128; y += 16) {
+      for (let x = 0; x < 256; x += 16) {
+        const seed = Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+        const r = seed - Math.floor(seed);
+        if (r > 0.68) {
+          ctx.fillStyle = r > 0.88 ? 'rgba(255,222,158,0.68)' : 'rgba(130,195,235,0.42)';
+          ctx.fillRect(x + 2, y + 2, 12, 12);
+        } else {
+          ctx.fillStyle = 'rgba(28,62,92,0.85)';
+          ctx.fillRect(x + 2, y + 2, 12, 12);
+        }
+      }
+    }
+    // Steel vertical & horizontal mullions
+    ctx.fillStyle = '#475569';
+    for (let x = 0; x < 256; x += 16) ctx.fillRect(x, 0, 2, 128);
+    for (let y = 0; y < 128; y += 32) ctx.fillRect(0, y, 256, 3);
+    const tex = new THREE.CanvasTexture(cv);
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(6, 1);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    this.managedTextures.push(tex);
+    return tex;
   }
 
   _buildHeathrowTerminalsAndTower() {
     const grp = new THREE.Group();
     const concreteMat = new THREE.MeshStandardMaterial({ color: 0xd6dbe2, roughness: 0.62, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
     const silverMat   = new THREE.MeshStandardMaterial({ color: 0xbac4d0, roughness: 0.34, metalness: 0.62 });
-    const glassMat    = new THREE.MeshStandardMaterial({ color: 0x1d4260, roughness: 0.12, metalness: 0.78, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+    const glassMat    = new THREE.MeshStandardMaterial({
+      map: this._createTerminalFacadeTexture(),
+      color: 0xffffff,
+      roughness: 0.16,
+      metalness: 0.68,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
     const roofDarkMat = new THREE.MeshStandardMaterial({ color: 0x3d4550, roughness: 0.72, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
     const redMat      = new THREE.MeshStandardMaterial({ color: 0xc81c28, roughness: 0.42, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
     const baBlueMat   = new THREE.MeshStandardMaterial({ color: 0x0d2858, roughness: 0.38, polygonOffset: true, polygonOffsetFactor: -1.5, polygonOffsetUnits: -1.5 });
@@ -766,13 +823,14 @@ export class AirportWorld {
       const bank = new THREE.Mesh(new THREE.CylinderGeometry(1, 1.07, 7, 24), bankMat);
       bank.scale.set(sx, 1, sz);
       bank.position.set(rx, 3.2, rz);
-      this.scene.add(bank);
+      this.reservoirsGroup.add(bank);
       const water = new THREE.Mesh(new THREE.CircleGeometry(1, 24), waterMat);
       water.rotation.x = -Math.PI / 2;
       water.scale.set(sx * 0.97, sz * 0.97, 1);
       water.position.set(rx, 6.8, rz);
-      this.scene.add(water);
+      this.reservoirsGroup.add(water);
     }
+    this.scene.add(this.reservoirsGroup);
 
     // 2. M25 London Orbital Motorway (running North–South right behind Terminal 5 at Z = -4,280 m)
     //    & A4 Bath Road (North perimeter at X = +520 m)
@@ -964,13 +1022,28 @@ export class AirportWorld {
     addLightBatch(centerPts, 0xfffdf2, 0.62);
 
     // Green Threshold Bars (27R at z=+2 & 27L at z=-238) + Red End Bars
-    const greenPts = [], redPts = [];
+    const greenPts = [];
     for (let x = -24; x <= 24; x += 3.5) {
       greenPts.push([x, 0.45, 2], [-1415 + x, 0.45, -238]);
-      redPts.push([x, 0.45, -EGLL_RWY_LEN - 2], [-1415 + x, 0.45, -3902]);
     }
     addLightBatch(greenPts, 0x22ff66, 1.15);
-    addLightBatch(redPts, 0xff2222, 1.15);
+
+    // Movable active-runway Red End Bar (repositioned dynamically for shorter runways!)
+    const endPositions = [];
+    for (let x = -24; x <= 24; x += 3.5) endPositions.push(x);
+    const endMat = new THREE.MeshBasicMaterial({ color: 0xff2222 });
+    const endInst = new THREE.InstancedMesh(bulbGeo, endMat, endPositions.length);
+    const endDummy = new THREE.Object3D();
+    endPositions.forEach((x, idx) => {
+      endDummy.position.set(x, 0.45, 0);
+      endDummy.scale.setScalar(1.15);
+      endDummy.updateMatrix();
+      endInst.setMatrixAt(idx, endDummy.matrix);
+    });
+    endInst.instanceMatrix.needsUpdate = true;
+    endInst.position.set(0, 0, -EGLL_RWY_LEN - 2);
+    this.endBarMesh = endInst;
+    this.scene.add(endInst);
 
     // Green Taxiway Centerline / Blue Edge Lights along Alpha & Bravo
     const bluePts = [];
@@ -1110,6 +1183,7 @@ export class AirportWorld {
 
     // 4. Scenery detail (suburbs, trees, parked airliners, distant skyline)
     const sc = settings.scenery || 'high';
+    this.lastScenerySetting = sc;
     if (this.housesInst) {
       this.housesInst.count = sc === 'low' ? Math.round(this.fullHouseCount * 0.15)
         : (sc === 'medium' ? Math.round(this.fullHouseCount * 0.55) : this.fullHouseCount);
@@ -1122,7 +1196,7 @@ export class AirportWorld {
       this.parkedAirlinersGroup.visible = sc !== 'low';
     }
     if (this.skylineGroup) {
-      this.skylineGroup.visible = sc === 'high';
+      this.skylineGroup.visible = (sc === 'high') && (this.currentAirportId === 'egll');
     }
     if (this.swellsGroup) {
       this.swellsGroup.visible = sc !== 'low';
@@ -1137,6 +1211,196 @@ export class AirportWorld {
 
     // 6. Tire smoke particle budget
     this.maxSmokeParticles = settings.smokeMax || 45;
+  }
+
+  _buildExtraAirportEnvironments() {
+    // 1. INNSBRUCK (LOWI) — Dramatic snow-capped Alpine valley peaks surrounding both sides of the runway!
+    const lowiGrp = new THREE.Group();
+    const rockMat = new THREE.MeshStandardMaterial({ color: 0x4b5563, roughness: 0.92, flatShading: true });
+    const snowMat = new THREE.MeshStandardMaterial({
+      color: 0xeef4fa,
+      roughness: 0.85,
+      flatShading: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    const alpinePeaks = [
+      // North wall (Nordkette range!)
+      [1150, -600, 680, 950], [1400, -1600, 820, 1150], [1280, -2700, 760, 1020],
+      [1500, -3900, 900, 1250], [1350, 800, 640, 880], [1600, 2200, 700, 1050],
+      // South wall (Patscherkofel range!)
+      [-1250, -400, 620, 920], [-1450, -1500, 780, 1100], [-1320, -2600, 840, 1180],
+      [-1550, -3800, 740, 1080], [-1280, 900, 580, 840], [-1520, 2100, 660, 980],
+      // Far west valley ridge
+      [0, -6800, 1100, 1900], [-900, -6200, 940, 1500], [950, -6400, 960, 1550],
+    ];
+    for (const [x, z, h, r] of alpinePeaks) {
+      const m = new THREE.Mesh(new THREE.ConeGeometry(r, h, 7), rockMat);
+      m.position.set(x, h * 0.44, z);
+      lowiGrp.add(m);
+      const cap = new THREE.Mesh(new THREE.ConeGeometry(r * 0.47, h * 0.44, 7), snowMat);
+      cap.position.set(x, h * 0.72 + 12, z);
+      lowiGrp.add(cap);
+    }
+    lowiGrp.visible = false;
+    this.airportGroups.lowi = lowiGrp;
+    this.scene.add(lowiGrp);
+
+    // 2. MADEIRA / FUNCHAL (LPMA) — Atlantic Ocean along East/South side + Towering Volcanic Cliffs on North!
+    const lpmaGrp = new THREE.Group();
+    const oceanMat = new THREE.MeshStandardMaterial({
+      color: 0x0b4b75,
+      roughness: 0.16,
+      metalness: 0.52,
+      envMapIntensity: 1.25,
+    });
+    const ocean = new THREE.Mesh(new THREE.PlaneGeometry(24000, 24000), oceanMat);
+    ocean.rotation.x = -Math.PI / 2;
+    ocean.position.set(-12085, -0.18, -1200);
+    lpmaGrp.add(ocean);
+    const oceanSouth = new THREE.Mesh(new THREE.PlaneGeometry(24000, 12000), oceanMat);
+    oceanSouth.rotation.x = -Math.PI / 2;
+    oceanSouth.position.set(0, -0.20, 6200);
+    lpmaGrp.add(oceanSouth);
+    const cliffMat = new THREE.MeshStandardMaterial({ color: 0x3f4a3c, roughness: 0.94, flatShading: true });
+    for (const [x, z, h, r] of [
+      [820, -400, 320, 520], [960, -1400, 410, 620], [880, -2500, 360, 540], [1050, 900, 290, 480],
+    ]) {
+      const cliff = new THREE.Mesh(new THREE.ConeGeometry(r, h, 8), cliffMat);
+      cliff.position.set(x, h * 0.42, z);
+      lpmaGrp.add(cliff);
+    }
+    lpmaGrp.visible = false;
+    this.airportGroups.lpma = lpmaGrp;
+    this.scene.add(lpmaGrp);
+
+    // 3. WARSAW CHOPIN (EPWA) — Downtown Warsaw Skyline + Palace of Culture & Science silhouette!
+    const epwaGrp = new THREE.Group();
+    const cityMat = new THREE.MeshStandardMaterial({ color: 0x526073, roughness: 0.55, metalness: 0.38 });
+    const pkinMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.72 });
+    const pkinBase = new THREE.Mesh(new THREE.BoxGeometry(110, 145, 110), pkinMat);
+    pkinBase.position.set(400, 72.5, -5200);
+    epwaGrp.add(pkinBase);
+    const pkinSpire = new THREE.Mesh(new THREE.ConeGeometry(28, 92, 4), pkinMat);
+    pkinSpire.position.set(400, 191, -5200);
+    epwaGrp.add(pkinSpire);
+    for (const [bx, bz, bh, bw] of [
+      [150, -5100, 210, 44], [640, -5300, 240, 48], [860, -5150, 185, 42],
+      [-120, -5250, 195, 45], [280, -5450, 260, 46],
+    ]) {
+      const b = new THREE.Mesh(new THREE.BoxGeometry(bw, bh, bw), cityMat);
+      b.position.set(bx, bh * 0.5, bz);
+      epwaGrp.add(b);
+    }
+    // Red & white EPWA ATC tower accent
+    const epwaTower = new THREE.Mesh(new THREE.CylinderGeometry(3.8, 5.4, 52, 10), pkinMat);
+    epwaTower.position.set(-420, 26, -1550);
+    epwaGrp.add(epwaTower);
+    epwaGrp.visible = false;
+    this.airportGroups.epwa = epwaGrp;
+    this.scene.add(epwaGrp);
+
+    // 4. GDAŃSK (EPGD) — Amber terminal accent + Pomeranian pine tree border!
+    const epgdGrp = new THREE.Group();
+    const amberMat = new THREE.MeshStandardMaterial({ color: 0xd98a2b, roughness: 0.35, metalness: 0.32 });
+    const pineMat = new THREE.MeshStandardMaterial({ color: 0x1e3f22, roughness: 0.94, flatShading: true });
+    const gdaRoof = new THREE.Mesh(new THREE.BoxGeometry(190, 6, 48), amberMat);
+    gdaRoof.position.set(-340, 18, -1100);
+    epgdGrp.add(gdaRoof);
+    const pineGeo = new THREE.ConeGeometry(8, 22, 6);
+    const pineInst = new THREE.InstancedMesh(pineGeo, pineMat, 90);
+    const dummy = new THREE.Object3D();
+    for (let i = 0; i < 90; i++) {
+      const side = i % 2 === 0 ? 1 : -1;
+      const px = side * (95 + ((i * 37) % 240));
+      const pz = -2800 + ((i * 97) % 4200);
+      dummy.position.set(px, 10, pz);
+      const sc = 0.8 + ((i * 19) % 10) * 0.08;
+      dummy.scale.setScalar(sc);
+      dummy.updateMatrix();
+      pineInst.setMatrixAt(i, dummy.matrix);
+    }
+    pineInst.instanceMatrix.needsUpdate = true;
+    epgdGrp.add(pineInst);
+    epgdGrp.visible = false;
+    this.airportGroups.epgd = epgdGrp;
+    this.scene.add(epgdGrp);
+  }
+
+  setAirport(airport, surfaceCondition = 'dry') {
+    if (!airport) return;
+    this.currentAirportId = airport.id;
+
+    // 1. Reuse or generate crisp runway texture with matching designators & length!
+    let tex = this.runwayTexturesCache.get(airport.id);
+    if (!tex) {
+      tex = this._createRunwayTexture(
+        airport.eastNum,
+        airport.eastLetter,
+        airport.westNum,
+        airport.westLetter,
+        airport.runwayLenM
+      );
+      this.runwayTexturesCache.set(airport.id, tex);
+    }
+    if (this.activeRunwayMat) {
+      this.activeRunwayMat.map = tex;
+      this.activeRunwayMat.needsUpdate = true;
+    }
+
+    // 2. Scale & reposition active runway & shoulder plane (base PlaneGeometry is EGLL 50 x 3902)
+    if (this.activeRunwayMesh) {
+      this.activeRunwayMesh.scale.set(
+        airport.runwayWidthM / EGLL_RWY_WIDTH,
+        airport.runwayLenM / EGLL_RWY_LEN,
+        1
+      );
+      this.activeRunwayMesh.position.set(0, 0.0, -airport.runwayLenM / 2);
+    }
+    if (this.activeShoulderMesh) {
+      this.activeShoulderMesh.scale.set(
+        (airport.runwayWidthM + 16) / 66,
+        (airport.runwayLenM + 140) / (EGLL_RWY_LEN + 140),
+        1
+      );
+      this.activeShoulderMesh.position.set(0, -0.16, -airport.runwayLenM / 2);
+    }
+    if (this.endBarMesh) {
+      this.endBarMesh.position.set(0, 0, -airport.runwayLenM - 2);
+    }
+
+    // 3. Toggle Heathrow-specific parallel runway / reservoirs vs. other airport landmarks!
+    const isEgll = airport.id === 'egll';
+    this.rwy27LGroup.visible = isEgll;
+    this.reservoirsGroup.visible = isEgll;
+    if (this.skylineGroup) {
+      this.skylineGroup.visible = isEgll && (this.lastScenerySetting !== 'low');
+    }
+    for (const [id, grp] of Object.entries(this.airportGroups)) {
+      grp.visible = (id === airport.id);
+    }
+
+    this.setSurfaceCondition(surfaceCondition);
+  }
+
+  setSurfaceCondition(cond = 'dry') {
+    this.currentSurface = cond;
+    if (!this.activeRunwayMat) return;
+    if (cond === 'wet') {
+      this.activeRunwayMat.roughness = 0.24;
+      this.activeRunwayMat.metalness = 0.32;
+      this.activeRunwayMat.envMapIntensity = 1.65;
+    } else if (cond === 'icy') {
+      this.activeRunwayMat.roughness = 0.14;
+      this.activeRunwayMat.metalness = 0.42;
+      this.activeRunwayMat.envMapIntensity = 1.85;
+    } else {
+      this.activeRunwayMat.roughness = 0.78;
+      this.activeRunwayMat.metalness = 0.06;
+      this.activeRunwayMat.envMapIntensity = 0.90;
+    }
+    this.activeRunwayMat.needsUpdate = true;
   }
 
   spawnTireSmoke(worldPos, impactFpm = 180) {

@@ -42,8 +42,72 @@ export class TouchControls {
     this.elRev        = document.getElementById('tc-rev');
     this.elBrake      = document.getElementById('tc-brake');
     this.elCam        = document.getElementById('tc-cam');
+    this.elGyro       = document.getElementById('tc-gyro');
+
+    // Optional Gyroscope / Accelerometer tilt steering (Mobile Mode)
+    this.gyroEnabled = false;
+    this.gyroCalibrated = false;
+    this.gyroBaseBeta = 0;
+    this.gyroBaseGamma = 0;
+    this.gyroPitch = 0;
+    this.gyroRoll = 0;
+    this._onDeviceOrientation = (e) => this._handleOrientation(e);
 
     this._bindEvents();
+  }
+
+  _handleOrientation(e) {
+    if (!this.gyroEnabled || !this.enabled) return;
+    // Detect landscape screen orientation so tilt feels natural!
+    const angle = (screen.orientation && typeof screen.orientation.angle === 'number')
+      ? screen.orientation.angle
+      : (typeof window.orientation === 'number' ? window.orientation : 90);
+    const beta = typeof e.beta === 'number' ? e.beta : 0;   // front/back tilt
+    const gamma = typeof e.gamma === 'number' ? e.gamma : 0; // left/right tilt
+
+    // Map device axes cleanly for landscape left/right hold
+    const rollAxis = angle === -90 || angle === 270 ? -beta : beta;
+    const pitchAxis = angle === -90 || angle === 270 ? gamma : -gamma;
+
+    if (!this.gyroCalibrated) {
+      this.gyroBaseBeta = rollAxis;
+      this.gyroBaseGamma = pitchAxis;
+      this.gyroCalibrated = true;
+    }
+
+    const deadzone = (v, dz = 2.0) => (Math.abs(v) < dz ? 0 : (v - Math.sign(v) * dz));
+    const clamp = (v) => Math.max(-1, Math.min(1, v));
+    this.gyroRoll = clamp(deadzone(rollAxis - this.gyroBaseBeta, 2.2) / 22.0);
+    this.gyroPitch = clamp(deadzone(pitchAxis - this.gyroBaseGamma, 2.2) / 18.0);
+  }
+
+  async toggleGyro() {
+    if (this.gyroEnabled) {
+      this.gyroEnabled = false;
+      this.gyroPitch = 0;
+      this.gyroRoll = 0;
+      window.removeEventListener('deviceorientation', this._onDeviceOrientation);
+      if (this.elGyro) this.elGyro.classList.remove('active');
+      return false;
+    }
+    if (typeof window.DeviceOrientationEvent === 'undefined') {
+      if (this.elGyro) this.elGyro.textContent = 'BRAK ŻYRO';
+      return false;
+    }
+    // iOS 13+ requires explicit permission gesture!
+    if (typeof window.DeviceOrientationEvent.requestPermission === 'function') {
+      try {
+        const res = await window.DeviceOrientationEvent.requestPermission();
+        if (res !== 'granted') return false;
+      } catch (_) {
+        return false;
+      }
+    }
+    this.gyroCalibrated = false;
+    this.gyroEnabled = true;
+    window.addEventListener('deviceorientation', this._onDeviceOrientation);
+    if (this.elGyro) this.elGyro.classList.add('active');
+    return true;
   }
 
   setEnabled(on) {
@@ -60,6 +124,9 @@ export class TouchControls {
     this.pitch = 0;
     this.roll = 0;
     this.yaw = 0;
+    this.gyroPitch = 0;
+    this.gyroRoll = 0;
+    this.gyroCalibrated = false;
     this.braking = false;
     this.stickPointerId = null;
     this.throttlePointerId = null;
@@ -230,6 +297,13 @@ export class TouchControls {
     bindTap(this.elCam, () => {
       this.cb.onCycleCamera?.();
     });
+    if (this.elGyro) {
+      this.elGyro.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.cb.onUnlockAudio?.();
+        this.toggleGyro();
+      });
+    }
   }
 
   _updateStickVisual(dx, dy) {

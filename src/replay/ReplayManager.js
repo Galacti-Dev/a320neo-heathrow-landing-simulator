@@ -36,11 +36,30 @@ export class ReplayManager {
     this.playing = true;
     this.speed = 1.0;           // 0.25, 0.5, 1, 2, 4
     this.loop = true;
+    this.autoDirector = false;
+    this.showMiniHud = true;
+    this.peakTouchdownFpm = null;
     this.playTime = 0;
     this._prevPlayTime = 0;
 
     // Reusable interpolated physics-like state object consumed by A320ModelController, CameraController, PFD & HUD!
     this.state = this._createEmptyState();
+  }
+
+  getRecommendedDirectorCamera() {
+    if (!this.hasRecording) return null;
+    const refT = this.touchdownTime !== null ? (this.playTime - this.touchdownTime) : null;
+    if (refT !== null) {
+      if (refT < -11) return 4;      // 5. Wieża (establishing approach)
+      if (refT < -4.2) return 3;     // 4. Skrzydło (flaps & flare)
+      if (refT < 1.6) return 5;      // 6. Podwozie (touchdown & tire smoke!)
+      if (refT < 7.0) return 6;      // 7. Przelot (spotter side pass + reversers)
+      return 7;                      // 8. Ogon (rollout overview)
+    }
+    const norm = this.duration > 0.1 ? (this.playTime - this.startTime) / this.duration : 0;
+    if (norm < 0.33) return 4;
+    if (norm < 0.66) return 3;
+    return 7;
   }
 
   _createEmptyState() {
@@ -104,6 +123,7 @@ export class ReplayManager {
     this.events.length = 0;
     this.touchdownTime = null;
     this.touchdownPos = null;
+    this.peakTouchdownFpm = null;
     this._accum = 0;
     this.active = false;
     this.playing = true;
@@ -222,6 +242,7 @@ export class ReplayManager {
       this.touchdownTime = simTime;
       this.touchdownPos = { x: worldPos.x, y: worldPos.y, z: worldPos.z };
     }
+    this.peakTouchdownFpm = Math.max(this.peakTouchdownFpm || 0, Math.round(impactFpm));
   }
 
   start(startFromTouchdownLead = false) {
