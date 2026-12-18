@@ -13,6 +13,7 @@ import {
   GRAPHICS_PRESETS,
   SHADOW_CONFIGS,
 } from './graphics/GraphicsManager.js';
+import { ReplayManager } from './replay/ReplayManager.js';
 
 /**
  * Airbus A320neo Wizz Air (HA-LJA) — Full 3D Browser Landing Simulator
@@ -84,11 +85,13 @@ const pfdCanvas = document.getElementById('pfd-canvas');
 const pfd = new AirbusPFD(pfdCanvas);
 const cockpitDisplays = new CockpitDisplays(pfdCanvas);
 const sound = new SoundEngine();
+const replay = new ReplayManager();
 
-// Hook touchdown event for volumetric tire smoke & chirp sound!
+// Hook touchdown event for volumetric tire smoke, chirp sound & replay marker!
 physics.onTouchdownEvent = (_leg, worldPos, impactFpm) => {
   world.spawnTireSmoke(worldPos, impactFpm);
   sound.playTouchdownSound(impactFpm);
+  replay.recordTouchdownEvent(physics.simTime, worldPos, impactFpm);
 };
 
 // Simulator UI State
@@ -99,6 +102,8 @@ let inPreFlight = true;
 let rotateDismissed = false;
 let isMobileMode = initialMobileDetected;
 let scoreShown = false;
+let replayOpenedFromScorecard = false;
+let savedCamModeBeforeReplay = 0;
 const keysDown = new Set();
 
 // DOM references
@@ -112,6 +117,15 @@ const elHelpMod    = document.getElementById('help-modal');
 const elGfxMod     = document.getElementById('graphics-modal');
 const elFpsBadge   = document.getElementById('fps-badge');
 const elBtnGfx     = document.getElementById('btn-graphics');
+const elBtnReplay  = document.getElementById('btn-replay');
+const elReplayBar  = document.getElementById('replay-bar');
+const elReplayTime = document.getElementById('replay-time');
+const elReplayScrub= document.getElementById('replay-scrubber');
+const elReplayTdMk = document.getElementById('replay-td-marker');
+const elRpPlay     = document.getElementById('rp-play');
+const elRpTd       = document.getElementById('rp-td');
+const elRpLoop     = document.getElementById('rp-loop');
+const elRpCams     = document.getElementById('rp-cams');
 const elPreflight  = document.getElementById('preflight-overlay');
 const elPfScenario = document.getElementById('pf-scenario');
 const elPfWeather  = document.getElementById('pf-weather');
@@ -300,8 +314,161 @@ elGfxIbl?.addEventListener('change', (e) => graphics.updateSetting('ibl', e.targ
 elGfxBlur?.addEventListener('change', (e) => graphics.updateSetting('hudBlur', e.target.checked));
 elGfxShowFps?.addEventListener('change', (e) => graphics.updateSetting('showFps', e.target.checked));
 
+// Populate Replay Multi-Camera Switcher Pills (all 8 cameras!)
+if (elRpCams) {
+  CAMERA_MODES.forEach((m, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'rp-cam-btn' + (idx === 0 ? ' active' : '');
+    btn.dataset.cam = String(idx);
+    btn.textContent = `${idx + 1}. ${m.short || m.label}`;
+    btn.addEventListener('click', () => camCtrl.setMode(idx));
+    elRpCams.appendChild(btn);
+  });
+}
+
+function syncReplayCameraPills(idx) {
+  if (!elRpCams) return;
+  elRpCams.querySelectorAll('.rp-cam-btn').forEach((b) => {
+    b.classList.toggle('active', Number(b.dataset.cam) === idx);
+  });
+}
+
+function formatMMSS(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const mm = String(Math.floor(s / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  return `${mm}:${ss}`;
+}
+
+function syncReplayBarUI() {
+  if (!replay.active) return;
+  const relCur = Math.max(0, replay.playTime - replay.startTime);
+  const dur = Math.max(0.01, replay.duration);
+  if (elReplayTime) elReplayTime.textContent = `${formatMMSS(relCur)} / ${formatMMSS(dur)}`;
+  if (elReplayScrub && !elReplayScrub.matches(':active')) {
+    elReplayScrub.value = String(Math.round((relCur / dur) * 1000));
+  }
+  if (elRpPlay) {
+    elRpPlay.textContent = replay.playing ? '⏸ Pauza' : '▶ Odtwórz';
+    elRpPlay.classList.toggle('active', replay.playing);
+  }
+  if (elRpLoop) {
+    elRpLoop.classList.toggle('active', replay.loop);
+  }
+  document.querySelectorAll('#rp-speeds button').forEach((b) => {
+    b.classList.toggle('active', Number(b.dataset.speed) === replay.speed);
+  });
+}
+
+function enterReplay({ fromScorecard = false, preferTouchdownLead = false, initialCamera = null } = {}) {
+  if (!replay.hasRecording) {
+    elAlert.textContent = 'Brak nagrania — polataj chwilę, aby obejrzeć powtórkę!';
+    elAlert.className = 'warn';
+    setTimeout(() => { if (!replay.active) elAlert.className = 'hidden'; }, 2400);
+    return;
+  }
+  sound.unlock();
+  replayOpenedFromScorecard = fromScorecard;
+  savedCamModeBeforeReplay = camCtrl.mode;
+  camCtrl.setFlybyAnchor(replay.touchdownPos);
+
+  replay.start(preferTouchdownLead);
+  elScoreMod.classList.add('hidden');
+  elReplayBar?.classList.remove('hidden');
+  document.body.classList.add('replay-mode');
+  touchCtrl.setEnabled(false);
+  elBtnReplay?.classList.add('active');
+
+  // Show Touchdown Marker pin on timeline if touchdown occurred
+  const hasTd = replay.touchdownTime !== null && replay.duration > 0.1;
+  if (elReplayTdMk) {
+    elReplayTdMk.classList.toggle('hidden', !hasTd);
+    if (hasTd) {
+      const pct = THREE.MathUtils.clamp(((replay.touchdownTime - replay.startTime) / replay.duration) * 100, 2, 98);
+      elReplayTdMk.style.left = `${pct}%`;
+    }
+  }
+  if (elRpTd) elRpTd.classList.toggle('hidden', !hasTd);
+
+  if (initialCamera !== null) {
+    camCtrl.setMode(initialCamera);
+  }
+  syncReplayCameraPills(camCtrl.mode);
+  camCtrl.snap(replay.state);
+  syncReplayBarUI();
+}
+
+function exitReplay({ reopenScorecard = true } = {}) {
+  if (!replay.active) return;
+  replay.stop();
+  elReplayBar?.classList.add('hidden');
+  document.body.classList.remove('replay-mode');
+  elBtnReplay?.classList.remove('active');
+  touchCtrl.setEnabled(isMobileMode && !inPreFlight);
+
+  camCtrl.setMode(savedCamModeBeforeReplay);
+  aircraft.update(physics, 0, world.nightFactor);
+  world.update(0, physics.position);
+  camCtrl.snap(physics);
+
+  if (reopenScorecard && replayOpenedFromScorecard && scoreShown) {
+    elScoreMod.classList.remove('hidden');
+  } else if (!scoreShown) {
+    // Pause live flight cleanly when returning mid-approach so pilot doesn't dive unexpectedly
+    isPaused = true;
+    document.getElementById('btn-pause').textContent = '▶ Wznów';
+  }
+}
+
+// Replay Bar Event Bindings
+elBtnReplay?.addEventListener('click', () => {
+  if (replay.active) exitReplay({ reopenScorecard: false });
+  else enterReplay({ fromScorecard: false, preferTouchdownLead: false });
+});
+document.getElementById('rp-start')?.addEventListener('click', () => {
+  replay.seek(replay.startTime);
+  syncReplayBarUI();
+});
+document.getElementById('rp-back')?.addEventListener('click', () => {
+  replay.seek(replay.playTime - 5);
+  syncReplayBarUI();
+});
+document.getElementById('rp-fwd')?.addEventListener('click', () => {
+  replay.seek(replay.playTime + 5);
+  syncReplayBarUI();
+});
+elRpPlay?.addEventListener('click', () => {
+  if (!replay.playing && replay.playTime >= replay.endTime - 0.05) {
+    replay.seek(replay.startTime);
+  }
+  replay.playing = !replay.playing;
+  syncReplayBarUI();
+});
+elRpTd?.addEventListener('click', () => {
+  replay.jumpToTouchdown(6);
+  replay.playing = true;
+  syncReplayBarUI();
+});
+elRpLoop?.addEventListener('click', () => {
+  replay.loop = !replay.loop;
+  syncReplayBarUI();
+});
+document.getElementById('rp-exit')?.addEventListener('click', () => exitReplay({ reopenScorecard: true }));
+document.querySelectorAll('#rp-speeds button').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    replay.speed = Number(btn.dataset.speed);
+    syncReplayBarUI();
+  });
+});
+elReplayScrub?.addEventListener('input', (e) => {
+  replay.seekNormalized(Number(e.target.value) / 1000);
+  syncReplayBarUI();
+});
+
 camCtrl.onModeChange = (idx) => {
   elCamera.value = String(idx);
+  syncReplayCameraPills(idx);
   // In 1st-Person Cockpit View, cleanly hide the floating 2D PFD & 2D ECAM overlays so the
   // entire 3D Airbus A320neo cockpit (live 3D PFD/ND/ECAM, MCDU, sidestick, throttle!) is unobstructed!
   const isCockpit = (idx === 2);
@@ -316,6 +483,7 @@ camCtrl.onModeChange = (idx) => {
 };
 
 function loadScenario(id, keepPaused = false) {
+  if (replay.active) exitReplay({ reopenScorecard: false });
   currentScenarioId = id;
   elScenario.value = id;
   if (elPfScenario) elPfScenario.value = id;
@@ -324,6 +492,9 @@ function loadScenario(id, keepPaused = false) {
   if (elPfWeather) elPfWeather.value = sc.weather;
   world.applyWeather(sc.weather);
   physics.reset(sc);
+  replay.reset();
+  replay.record(physics, 0.1);
+  camCtrl.setFlybyAnchor(null);
   touchCtrl.resetInputs();
   camCtrl.snap(physics);
   sound.resetCallouts(physics.aglM * 3.28084);
@@ -445,6 +616,10 @@ window.addEventListener('pointerup', () => {
 });
 
 // Scorecard modal buttons
+document.getElementById('btn-score-replay')?.addEventListener('click', () => {
+  // Start cinematic replay in Runway Flyby camera 10s before touchdown (user can tap any of the 8 cameras!)
+  enterReplay({ fromScorecard: true, preferTouchdownLead: true, initialCamera: 6 });
+});
 document.getElementById('btn-score-retry').addEventListener('click', () => loadScenario(currentScenarioId));
 document.getElementById('btn-score-next').addEventListener('click', () => {
   const idx = (scenarioKeys.indexOf(currentScenarioId) + 1) % scenarioKeys.length;
@@ -457,6 +632,46 @@ window.addEventListener('keydown', (e) => {
   if (e.target && (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT')) return;
   sound.unlock();
   keysDown.add(e.code);
+
+  // Camera shortcuts (1-8 & C) and Replay toggle (L) work in both live flight and replay!
+  if (e.code === 'KeyC') {
+    camCtrl.cycleMode();
+    return;
+  } else if (e.code >= 'Digit1' && e.code <= 'Digit8') {
+    camCtrl.setMode(Number(e.code.replace('Digit', '')) - 1);
+    return;
+  } else if (e.code === 'KeyL') {
+    if (replay.active) exitReplay({ reopenScorecard: true });
+    else enterReplay({ fromScorecard: false, preferTouchdownLead: false });
+    return;
+  } else if (e.code === 'KeyR') {
+    loadScenario(currentScenarioId);
+    return;
+  } else if (e.code === 'KeyH') {
+    elHelpMod.classList.toggle('hidden');
+    return;
+  }
+
+  // Dedicated Replay Mode shortcuts
+  if (replay.active) {
+    if (e.code === 'Space' || e.code === 'KeyP') {
+      e.preventDefault();
+      if (!replay.playing && replay.playTime >= replay.endTime - 0.05) replay.seek(replay.startTime);
+      replay.playing = !replay.playing;
+      syncReplayBarUI();
+    } else if (e.code === 'ArrowLeft') {
+      e.preventDefault();
+      replay.seek(replay.playTime - 5);
+      syncReplayBarUI();
+    } else if (e.code === 'ArrowRight') {
+      e.preventDefault();
+      replay.seek(replay.playTime + 5);
+      syncReplayBarUI();
+    } else if (e.code === 'Escape') {
+      exitReplay({ reopenScorecard: true });
+    }
+    return;
+  }
 
   if (e.code === 'KeyG') {
     physics.gearTarget = physics.gearTarget ? 0 : 1;
@@ -486,17 +701,9 @@ window.addEventListener('keydown', (e) => {
     physics.reverserTarget = 0;
     physics.input.throttle = 1.0;
     syncUIButtons();
-  } else if (e.code === 'KeyC') {
-    camCtrl.cycleMode();
-  } else if (e.code >= 'Digit1' && e.code <= 'Digit6') {
-    camCtrl.setMode(Number(e.code.replace('Digit', '')) - 1);
-  } else if (e.code === 'KeyR') {
-    loadScenario(currentScenarioId);
   } else if (e.code === 'KeyP') {
     isPaused = !isPaused;
     document.getElementById('btn-pause').textContent = isPaused ? '▶ Wznów' : '⏸ Pauza';
-  } else if (e.code === 'KeyH') {
-    elHelpMod.classList.toggle('hidden');
   }
 });
 
@@ -579,7 +786,7 @@ function showScorecard(res) {
 let lastPfdRenderMs = 0;
 let lastHudDomMs = 0;
 
-function updateHUD(now = performance.now()) {
+function updateHUD(now = performance.now(), p = physics) {
   const s = graphics.settings;
   const hudIntervalMs = (s.preset === 'low' || isMobileMode) ? 50 : 33; // ~20-30 Hz DOM writes
   const shouldUpdateDom = (now - lastHudDomMs) >= hudIntervalMs;
@@ -588,91 +795,95 @@ function updateHUD(now = performance.now()) {
     lastHudDomMs = now;
 
     // Top telemetry ribbon
-    const distKm = physics.distToThresholdM / 1000;
+    const distKm = p.distToThresholdM / 1000;
     document.getElementById('val-dist').textContent = distKm >= 0
       ? `${distKm.toFixed(2)} km`
-      : `PAS ${Math.round(-physics.distToThresholdM)} m`;
-    document.getElementById('val-agl').textContent = `${Math.round(physics.aglM * 3.28084)} ft`;
-    document.getElementById('val-vsi').textContent = `${physics.vsiFpm >= 0 ? '+' : ''}${Math.round(physics.vsiFpm)} fpm`;
-    document.getElementById('val-wind').textContent = `${String(physics.windFromDeg).padStart(3, '0')}° / ${physics.windSpeedKt} kt`;
-    document.getElementById('val-gload').textContent = `${physics.gLoad.toFixed(2)} G`;
-    document.getElementById('val-phase').textContent = physics.phase;
+      : `PAS ${Math.round(-p.distToThresholdM)} m`;
+    document.getElementById('val-agl').textContent = `${Math.round(p.aglM * 3.28084)} ft`;
+    document.getElementById('val-vsi').textContent = `${p.vsiFpm >= 0 ? '+' : ''}${Math.round(p.vsiFpm)} fpm`;
+    document.getElementById('val-wind').textContent = `${String(p.windFromDeg).padStart(3, '0')}° / ${p.windSpeedKt} kt`;
+    document.getElementById('val-gload').textContent = `${p.gLoad.toFixed(2)} G`;
+    document.getElementById('val-phase').textContent = replay.active ? `REPLAY · ${p.phase}` : p.phase;
 
     // PFD Footer & Glide status
-    document.getElementById('val-gs').textContent  = String(Math.round(physics.groundSpeedKt));
-    document.getElementById('val-aoa').textContent = `${physics.aoaDeg.toFixed(1)}°`;
-    document.getElementById('val-hdg').textContent = `${String(Math.round(physics.headingDeg)).padStart(3, '0')}°`;
+    document.getElementById('val-gs').textContent  = String(Math.round(p.groundSpeedKt));
+    document.getElementById('val-aoa').textContent = `${p.aoaDeg.toFixed(1)}°`;
+    document.getElementById('val-hdg').textContent = `${String(Math.round(p.headingDeg)).padStart(3, '0')}°`;
 
     const gsEl = document.getElementById('pfd-gs-status');
-    if (physics.onGround) {
+    if (p.onGround) {
       gsEl.textContent = 'ON GROUND'; gsEl.style.color = '#38bdf8';
-    } else if (Math.abs(physics.gsDev) < 0.45 && Math.abs(physics.locDev) < 0.45) {
+    } else if (Math.abs(p.gsDev) < 0.45 && Math.abs(p.locDev) < 0.45) {
       gsEl.textContent = 'ON GLIDE (2W/2R)'; gsEl.style.color = '#2ef28a';
-    } else if (physics.gsDev < -0.45) {
+    } else if (p.gsDev < -0.45) {
       gsEl.textContent = 'TOO HIGH'; gsEl.style.color = '#ffaa22';
-    } else if (physics.gsDev > 0.45) {
+    } else if (p.gsDev > 0.45) {
       gsEl.textContent = 'TOO LOW'; gsEl.style.color = '#ff3b4e';
     } else {
       gsEl.textContent = 'ALIGN LOC'; gsEl.style.color = '#ffaa22';
     }
 
-    // Desktop ECAM Engine & Systems (skip DOM writes when hidden in Mobile Mode!)
-    if (!isMobileMode) {
-      const n1Pct = Math.round(physics.n1 * 100);
+    // Desktop ECAM Engine & Systems (skip DOM writes when hidden in Mobile Mode or Replay Mode!)
+    if (!isMobileMode && !replay.active) {
+      const n1Pct = Math.round(p.n1 * 100);
       document.getElementById('val-n1-l').textContent = `${n1Pct}%`;
       document.getElementById('val-n1-r').textContent = `${n1Pct}%`;
       document.getElementById('bar-n1-l').style.width = `${n1Pct}%`;
       document.getElementById('bar-n1-r').style.width = `${n1Pct}%`;
-      elThrottle.value = String(Math.round(physics.input.throttle * 100));
+      elThrottle.value = String(Math.round(p.input.throttle * 100));
 
       const revBadge = document.getElementById('rev-badge');
-      revBadge.className = physics.reverserPos > 0.25 ? 'badge-rev' : 'badge-off';
-      revBadge.textContent = physics.reverserPos > 0.25 ? 'REV OPEN' : 'REV';
+      revBadge.className = p.reverserPos > 0.25 ? 'badge-rev' : 'badge-off';
+      revBadge.textContent = p.reverserPos > 0.25 ? 'REV OPEN' : 'REV';
 
-      document.getElementById('bar-spoiler').style.width = `${Math.round(physics.spoilersPos * 100)}%`;
-      document.getElementById('ecam-flex').textContent = `WING FLEX: ${physics.wingFlex >= 0 ? '+' : ''}${physics.wingFlex.toFixed(2)}`;
+      document.getElementById('bar-spoiler').style.width = `${Math.round(p.spoilersPos * 100)}%`;
+      document.getElementById('ecam-flex').textContent = `WING FLEX: ${p.wingFlex >= 0 ? '+' : ''}${p.wingFlex.toFixed(2)}`;
 
       // 3-Green Landing Gear Lights
-      const gearCls = physics.gearPos > 0.96 ? 'down' : (physics.gearPos < 0.04 ? 'up' : 'moving');
+      const gearCls = p.gearPos > 0.96 ? 'down' : (p.gearPos < 0.04 ? 'up' : 'moving');
       for (const id of ['gl-l', 'gl-n', 'gl-r']) {
         document.getElementById(id).className = `g-tri ${gearCls}`;
       }
 
       // Live 3-Leg Oleo Compression Bars
-      document.getElementById('oleo-l').style.width = `${Math.round(physics.gearState.mainL.compression * 100)}%`;
-      document.getElementById('oleo-n').style.width = `${Math.round(physics.gearState.nose.compression * 100)}%`;
-      document.getElementById('oleo-r').style.width = `${Math.round(physics.gearState.mainR.compression * 100)}%`;
+      document.getElementById('oleo-l').style.width = `${Math.round(p.gearState.mainL.compression * 100)}%`;
+      document.getElementById('oleo-n').style.width = `${Math.round(p.gearState.nose.compression * 100)}%`;
+      document.getElementById('oleo-r').style.width = `${Math.round(p.gearState.mainR.compression * 100)}%`;
     }
 
-    // Dynamic Cockpit Warnings / Alerts
-    const aglFt = physics.aglM * 3.28084;
-    if (physics.stallWarning) {
-      elAlert.textContent = '⚠ STALL — ZWIĘKSZ CIĄG I OPUŚĆ NOS!';
-      elAlert.className = 'danger';
-    } else if (physics.overspeedWarning) {
-      elAlert.textContent = '⚠ OVERSPEED / VFE — ZMNIEJSZ PRĘDKOŚĆ!';
-      elAlert.className = 'danger';
-    } else if (physics.gearPos < 0.9 && aglFt < 500 && !physics.onGround && physics.vsiFpm < -100) {
-      elAlert.textContent = '⚠ TOO LOW GEAR — WYPUŚĆ PODWOZIE [G]!';
-      elAlert.className = 'danger';
-    } else if (!physics.anyMainOnGround && aglFt < 35 && aglFt > 3 && physics.input.throttle > 0.15 && physics.phase !== 'TAKEOFF') {
-      elAlert.textContent = 'RETARD! ŚCIĄGNIJ CIĄG NA IDLE [0] I WYRÓWNAJ (FLARE)';
-      elAlert.className = 'warn';
-    } else if (physics.phase === 'ROLLOUT' && !physics.anyMainOnGround && physics.aglM > 0.35 && physics.touchdownData) {
-      elAlert.textContent = `⚠ ODBICIE (BOUNCE #${physics.bounceCount + 1}) · -${physics.touchdownData.fpm} FPM! UTRZYMAJ NOS I POSADŹ PONOWNIE!`;
-      elAlert.className = 'warn';
-    } else if (physics.phase === 'ROLLOUT' && physics.gearCollapsed && physics.groundSpeedKt > 20) {
-      elAlert.textContent = `⚠ BARDZO TWARDE PRZYZIEMIENIE (-${physics.touchdownData?.fpm || 0} FPM)! WYHAMUJ SAMOLOT DO ZERA [X] / [B]!`;
-      elAlert.className = 'danger';
-    } else if (physics.phase === 'ROLLOUT' && physics.touchdownData && physics.groundSpeedKt > 50) {
-      const bTxt = physics.bounceCount > 0 ? ` (BOUNCE ×${physics.bounceCount})` : '';
-      elAlert.textContent = `PRZYZIEMIENIE: -${physics.touchdownData.fpm} FPM${bTxt} · WŁĄCZ ODWRACACZE [X] I HAMUJ [B]!`;
-      elAlert.className = 'ok';
-    } else {
+    // Dynamic Cockpit Warnings / Alerts (suppress live flight alerts while watching replay)
+    if (replay.active) {
       elAlert.className = 'hidden';
+      syncReplayBarUI();
+    } else {
+      const aglFt = p.aglM * 3.28084;
+      if (p.stallWarning) {
+        elAlert.textContent = '⚠ STALL — ZWIĘKSZ CIĄG I OPUŚĆ NOS!';
+        elAlert.className = 'danger';
+      } else if (p.overspeedWarning) {
+        elAlert.textContent = '⚠ OVERSPEED / VFE — ZMNIEJSZ PRĘDKOŚĆ!';
+        elAlert.className = 'danger';
+      } else if (p.gearPos < 0.9 && aglFt < 500 && !p.onGround && p.vsiFpm < -100) {
+        elAlert.textContent = '⚠ TOO LOW GEAR — WYPUŚĆ PODWOZIE [G]!';
+        elAlert.className = 'danger';
+      } else if (!p.anyMainOnGround && aglFt < 35 && aglFt > 3 && p.input.throttle > 0.15 && p.phase !== 'TAKEOFF') {
+        elAlert.textContent = 'RETARD! ŚCIĄGNIJ CIĄG NA IDLE [0] I WYRÓWNAJ (FLARE)';
+        elAlert.className = 'warn';
+      } else if (p.phase === 'ROLLOUT' && !p.anyMainOnGround && p.aglM > 0.35 && p.touchdownData) {
+        elAlert.textContent = `⚠ ODBICIE (BOUNCE #${p.bounceCount + 1}) · -${p.touchdownData.fpm} FPM! UTRZYMAJ NOS I POSADŹ PONOWNIE!`;
+        elAlert.className = 'warn';
+      } else if (p.phase === 'ROLLOUT' && p.gearCollapsed && p.groundSpeedKt > 20) {
+        elAlert.textContent = `⚠ BARDZO TWARDE PRZYZIEMIENIE (-${p.touchdownData?.fpm || 0} FPM)! WYHAMUJ SAMOLOT DO ZERA [X] / [B]!`;
+        elAlert.className = 'danger';
+      } else if (p.phase === 'ROLLOUT' && p.touchdownData && p.groundSpeedKt > 50) {
+        const bTxt = p.bounceCount > 0 ? ` (BOUNCE ×${p.bounceCount})` : '';
+        elAlert.textContent = `PRZYZIEMIENIE: -${p.touchdownData.fpm} FPM${bTxt} · WŁĄCZ ODWRACACZE [X] I HAMUJ [B]!`;
+        elAlert.className = 'ok';
+      } else {
+        elAlert.className = 'hidden';
+      }
+      touchCtrl.syncVisuals(FLAP_DETENTS[p.flapsDetent].label);
     }
-
-    touchCtrl.syncVisuals(FLAP_DETENTS[physics.flapsDetent].label);
   }
 
   // Render 2D Airbus PFD at configured Hz; ONLY upload 3D Cockpit LCD textures when in 1PP Cockpit View!
@@ -680,14 +891,14 @@ function updateHUD(now = performance.now()) {
   const pfdHz = isCockpitView ? (s.cockpitHudHz || 30) : (s.pfdHz || 30);
   if (now - lastPfdRenderMs >= 1000 / Math.max(10, pfdHz)) {
     lastPfdRenderMs = now;
-    pfd.render(physics);
+    pfd.render(p);
   }
   if (isCockpitView) {
-    cockpitDisplays.update(physics, now, s.cockpitHudHz || 30);
+    cockpitDisplays.update(p, now, s.cockpitHudHz || 30);
   }
 
-  // Trigger Post-Landing Scorecard ONLY once pilot brings the aircraft to a complete STOP!
-  if (!scoreShown && physics.phase === 'STOPPED') {
+  // Trigger Post-Landing Scorecard ONLY once pilot brings the aircraft to a complete STOP (or crash)!
+  if (!replay.active && !scoreShown && (physics.phase === 'STOPPED' || physics.phase === 'CRASHED')) {
     scoreShown = true;
     showScorecard(physics.computeLandingScore());
   }
@@ -764,15 +975,28 @@ async function init() {
       lastTime = now;
 
       const blockedByRotate = document.body.classList.contains('require-landscape');
-      if (!isPaused && !inPreFlight && !blockedByRotate) {
+      let activeState = physics;
+
+      if (replay.active) {
+        const rState = replay.step(dt, (tdPos, impactFpm) => {
+          world.spawnTireSmoke(tdPos, impactFpm);
+          sound.playTouchdownSound(impactFpm);
+        });
+        activeState = rState;
+        const visDt = replay.playing ? dt * replay.speed : 0;
+        aircraft.update(rState, visDt, world.nightFactor);
+        world.update(visDt, rState.position);
+      } else if (!isPaused && !inPreFlight && !blockedByRotate) {
         pollFlightInputs(dt);
         physics.step(dt);
+        replay.record(physics, dt);
         aircraft.update(physics, dt, world.nightFactor);
         world.update(dt, physics.position);
         sound.update(physics, dt);
       }
-      camCtrl.update(physics, dt);
-      updateHUD(now);
+
+      camCtrl.update(activeState, dt);
+      updateHUD(now, activeState);
       renderer.render(scene, camera);
 
       // Live FPS counter update (~2.2 Hz)

@@ -110,6 +110,7 @@
       <div class="toolbar-actions">
         <button id="btn-mode-toggle" class="pill-btn" title="Przełącz tryb Desktop / Mobilny">🖥 PC</button>
         <button id="btn-graphics" class="pill-btn" title="Ustawienia grafiki i limitu FPS">⚙ Grafika</button>
+        <button id="btn-replay" class="pill-btn" title="Powtórka podejścia i lądowania [L]">🎬 Powtórka</button>
         <button id="btn-fbw" class="pill-btn active" title="Airbus Normal Law Fly-By-Wire">FBW: ON</button>
         <button id="btn-athr" class="pill-btn" title="Auto-Throttle (utrzymanie prędkości podejścia)">A/THR: OFF</button>
         <button id="btn-sound" class="pill-btn active" title="Dźwięk silników i komunikaty GPWS">🔊 Audio</button>
@@ -297,7 +298,8 @@
           <div><kbd>Spacja</kbd> lub <kbd>/</kbd></div><div>Hamulce aerodynamiczne (10 spojlerów na skrzydłach)</div>
           <div><kbd>X</kbd></div><div>Odwracacze ciągu (Reverse Thrust — dostępne po przyziemieniu!)</div>
           <div><kbd>B</kbd></div><div>Hamulce kół głównych (trzymaj)</div>
-          <div><kbd>C</kbd> / <kbd>1–6</kbd> / Mysz</div><div>Zmiana kamery (1: Pościg, 2: Orbit, 3: Kokpit 1PP, 4: Skrzydło, 5: Wieża EGLL, <b>6: Kamera Podwozia</b>!)</div>
+          <div><kbd>C</kbd> / <kbd>1–8</kbd> / Mysz</div><div>Zmiana kamery (1: Pościg, 2: Orbit, 3: Kokpit 1PP, 4: Skrzydło, 5: Wieża EGLL, <b>6: Podwozie</b>, <b>7: Przelot</b>, <b>8: Ogon</b>)</div>
+          <div><kbd>L</kbd></div><div>Natychmiastowa powtórka podejścia i lądowania (wielokamerowa + slow-motion)</div>
           <div><kbd>R</kbd> / <kbd>P</kbd></div><div>Natychmiastowy restart podejścia / Pauza</div>
         </div>
         <p class="tip-box">
@@ -446,12 +448,46 @@
           <div class="stat"><span>Droga zatrzymania</span><b id="st-stop">1420 m</b></div>
         </div>
         <div class="score-actions">
-          <button id="btn-score-retry" class="pill-btn accent">↻ Powtórz podejście [R]</button>
-          <button id="btn-score-next" class="pill-btn active">Następny scenariusz →</button>
-          <button id="btn-score-close" class="pill-btn">Podziwiaj samolot</button>
+          <button id="btn-score-replay" class="pill-btn active" type="button">🎬 Obejrzyj powtórkę</button>
+          <button id="btn-score-retry" class="pill-btn accent" type="button">↻ Powtórz podejście [R]</button>
+          <button id="btn-score-next" class="pill-btn" type="button">Następny scenariusz →</button>
+          <button id="btn-score-close" class="pill-btn" type="button">Podziwiaj samolot</button>
         </div>
       </div>
     </div>
+
+    <!-- Instant Flight Replay Transport & Multi-Camera Bar -->
+    <section id="replay-bar" class="hidden" aria-label="Odtwarzacz powtórki">
+      <div class="rp-top">
+        <span class="rp-badge"><span class="rp-dot"></span>POWTÓRKA</span>
+        <span id="replay-time" class="rp-time">00:00 / 00:00</span>
+        <div class="rp-timeline-wrap">
+          <input id="replay-scrubber" type="range" min="0" max="1000" value="0" />
+          <span id="replay-td-marker" class="rp-td-marker hidden" title="Moment przyziemienia">TD</span>
+        </div>
+      </div>
+      <div class="rp-controls">
+        <div class="rp-transport">
+          <button id="rp-start" class="rp-btn" type="button" title="Początek podejścia">⏮</button>
+          <button id="rp-back" class="rp-btn" type="button" title="Cofnij 5 s">−5s</button>
+          <button id="rp-play" class="rp-btn active" type="button" title="Odtwórz / Pauza [Spacja]">⏸ Pauza</button>
+          <button id="rp-fwd" class="rp-btn" type="button" title="Naprzód 5 s">+5s</button>
+          <button id="rp-td" class="rp-btn td hidden" type="button" title="Skocz 6 s przed przyziemienie">🎯 Przyziemienie</button>
+        </div>
+        <div class="rp-speeds" id="rp-speeds" role="group" aria-label="Prędkość odtwarzania">
+          <button class="rp-btn" data-speed="0.25" type="button">0.25×</button>
+          <button class="rp-btn" data-speed="0.5" type="button">0.5×</button>
+          <button class="rp-btn active" data-speed="1" type="button">1×</button>
+          <button class="rp-btn" data-speed="2" type="button">2×</button>
+          <button class="rp-btn" data-speed="4" type="button">4×</button>
+        </div>
+        <div class="rp-right">
+          <button id="rp-loop" class="rp-btn active" type="button" title="Zapętlaj powtórkę">🔁</button>
+          <button id="rp-exit" class="rp-btn exit" type="button">✕ Zakończ</button>
+        </div>
+      </div>
+      <div class="rp-cams" id="rp-cams" role="group" aria-label="Kamery powtórki"></div>
+    </section>
   </div>
 
   <script type="module" src="/src/main.js"></script>

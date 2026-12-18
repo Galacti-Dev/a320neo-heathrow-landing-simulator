@@ -12,12 +12,14 @@ import * as THREE from 'three';
  */
 
 export const CAMERA_MODES = [
-  { id: 'chase',   label: 'Pościg (Chase)' },
-  { id: 'orbit',   label: 'Swobodna (Orbit)' },
-  { id: 'cockpit', label: 'Kokpit 1PP (Pilot)' },
-  { id: 'wing',    label: 'Skrzydło (Wing View)' },
-  { id: 'tower',   label: 'Wieża Heathrow (Spotter)' },
-  { id: 'gear',    label: 'Podwozie (Gear Cam)' },
+  { id: 'chase',   label: 'Pościg (Chase)',          short: 'Pościg' },
+  { id: 'orbit',   label: 'Swobodna (Orbit)',        short: 'Orbit' },
+  { id: 'cockpit', label: 'Kokpit 1PP (Pilot)',      short: 'Kokpit' },
+  { id: 'wing',    label: 'Skrzydło (Wing View)',    short: 'Skrzydło' },
+  { id: 'tower',   label: 'Wieża Heathrow (Spotter)',short: 'Wieża' },
+  { id: 'gear',    label: 'Podwozie (Gear Cam)',     short: 'Podwozie' },
+  { id: 'flyby',   label: 'Przelot (Pas / Flyby)',   short: 'Przelot' },
+  { id: 'tail',    label: 'Ogon (Tail Cam)',         short: 'Ogon' },
 ];
 
 export class CameraController {
@@ -40,6 +42,9 @@ export class CameraController {
     this.gearYaw = 0.0;
     this.gearPitch = 0.0;
 
+    // Runway-side Flyby spotter anchor (defaults near 27R aiming point, snaps near actual touchdown in replay!)
+    this.flybyAnchor = new THREE.Vector3(46, 4.2, -260);
+
     this.isDragging = false;
     this.activePointerId = null;
     this.lastX = 0;
@@ -50,6 +55,14 @@ export class CameraController {
     this.initialized = false;
 
     this._bindEvents();
+  }
+
+  setFlybyAnchor(pos) {
+    if (pos) {
+      this.flybyAnchor.set(46, 4.2, THREE.MathUtils.clamp(pos.z - 25, -3600, 120));
+    } else {
+      this.flybyAnchor.set(46, 4.2, -260);
+    }
   }
 
   _bindEvents() {
@@ -122,12 +135,23 @@ export class CameraController {
     this.initialized = false;
     // Set optimal FOV & near plane per camera mode:
     // Larger near planes in exterior cams drastically improve mobile depth precision & prevent runway Z-fighting!
-    this.camera.fov = (this.mode === 2) ? 72 : (this.mode === 5 ? 66 : 52);
-    if (this.mode === 2 || this.mode === 5) {
+    if (this.mode === 2) {
+      this.camera.fov = 72;
+      this.camera.near = 0.14;
+    } else if (this.mode === 5) {
+      this.camera.fov = 66;
       this.camera.near = 0.14;
     } else if (this.mode === 3) {
+      this.camera.fov = 52;
+      this.camera.near = 0.5;
+    } else if (this.mode === 6) {
+      this.camera.fov = 40; // Telephoto Heathrow spotter lens!
+      this.camera.near = 1.2;
+    } else if (this.mode === 7) {
+      this.camera.fov = 62; // Classic wide Airbus Tail Fin camera!
       this.camera.near = 0.5;
     } else {
+      this.camera.fov = 52;
       this.camera.near = 1.2;
     }
     this.camera.updateProjectionMatrix();
@@ -214,11 +238,8 @@ export class CameraController {
       desiredPos.set(82, 11.5, -340);
       desiredTarget.copy(pos).add(new THREE.Vector3(0, 3.8, 0));
       lerpRate = 12.0;
-    } else {
+    } else if (this.mode === 5) {
       // 6. LANDING GEAR CAMERA (Kamera Podwozia — centralnie pod kadłubem za podwoziem głównym!)
-      // Dead-center under aft belly fairing (X = 0, Y = 1.24, Z = +5.4 m) looking straight forward:
-      // frames BOTH Left & Right Main Gear symmetrically, Nose Gear dead-center, both PW1100G engines,
-      // and Heathrow RWY 27R centerline straight ahead! Drag mouse to look around, double-click to recenter.
       const camLocal = new THREE.Vector3(0.0, 1.24, 5.40);
       const lookDirLocal = new THREE.Vector3(0, -0.025, -1).normalize();
       const headEuler = new THREE.Euler(this.gearPitch, this.gearYaw, 0, 'YXZ');
@@ -227,6 +248,22 @@ export class CameraController {
 
       desiredPos.copy(camLocal).applyQuaternion(q).add(pos);
       desiredPos.y = Math.max(0.35, desiredPos.y); // Never clip below runway asphalt during high-pitch flare!
+      desiredTarget.copy(lookLocal).applyQuaternion(q).add(pos);
+      this.camera.position.copy(desiredPos);
+      this.camera.up.set(0, 1, 0).applyQuaternion(q);
+      this.camera.lookAt(desiredTarget);
+      this.initialized = true;
+      return;
+    } else if (this.mode === 6) {
+      // 7. RUNWAY-SIDE FLYBY CAM (anchored right beside the touchdown zone / 27R threshold!)
+      desiredPos.copy(this.flybyAnchor);
+      desiredTarget.copy(pos).add(new THREE.Vector3(0, 3.6, 0));
+      lerpRate = 14.0;
+    } else {
+      // 8. AIRBUS TAIL FIN CAMERA (mounted atop vertical stabilizer looking forward over fuselage & wings!)
+      const tailLocal = new THREE.Vector3(0.0, 12.2, 16.5);
+      const lookLocal = new THREE.Vector3(0.0, 3.0, -18.0);
+      desiredPos.copy(tailLocal).applyQuaternion(q).add(pos);
       desiredTarget.copy(lookLocal).applyQuaternion(q).add(pos);
       this.camera.position.copy(desiredPos);
       this.camera.up.set(0, 1, 0).applyQuaternion(q);
